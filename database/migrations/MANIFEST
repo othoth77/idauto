@@ -55,3 +55,4 @@ migrations/ida-u4-archive-vin.sql                  table idauto_media_archive, i
 migrations/ida-u4b-vin-lookup-index.sql            index idx_idauto_facts_vin_upper
 migrations/ida-u5-carte-grise-sources.sql          column idauto_vehicle_documents.review_status, index idx_idauto_vdoc_sha
 migrations/ida-u6-carte-grise-intake.sql           column idauto_vehicle_documents.intake_status, index idx_idauto_vdoc_intake
+migrations/ida-c1-contact-owner-link.sql           column idauto_vehicle_owner_contacts.contact_id, constraint chk_owner_contact_cnt
