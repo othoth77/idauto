@@ -4,6 +4,7 @@
 # Added by the D011/D010 rollout (hub templates/rollout); project id from othkm projects/registry.json at 23967fbe271e.
 schema: mythos-project/1
 id: idauto
+project_id: PRJ-001  # permanent project ID allocated by othkm projects/registry.json (D021); never invented
 name: "IDauto"
 archetype: null  # to resolve with the owner (hub blueprints/README.md)
 owner: othoth77
