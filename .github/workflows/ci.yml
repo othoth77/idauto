@@ -81,6 +81,11 @@ jobs:
       - name: Database-free suites
         run: npm run test:offline
 
+      # D007 API conformance layer (reference/api-v1.js). Its own step because
+      # package.json is edited by open pull requests; see the suite's header.
+      - name: D007 API conformance (database-free)
+        run: node tests/conformance/api-v1-conformance-test.js
+
   # ---------------------------------------------------------------------------
   # Secret and estate hygiene. THIS REPOSITORY IS PUBLIC.
   #

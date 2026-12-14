@@ -1,0 +1,100 @@
+{
+  "openapi": "3.1.0",
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "info": {
+    "title": "IDauto v1 conformance layer (D007)",
+    "version": "1.0.0",
+    "summary": "Liveness, readiness, the FICHES v1 error envelope and Idempotency-Key handling added by reference/api-v1.js.",
+    "description": "Routes implemented by reference/api-v1.js (table V1_ROUTES), the D007 / STD-003 conformance layer that wraps reference/api.js. Every route under /v1/ is documented here and nothing else exists under it: tests/conformance/api-v1-conformance-test.js checks both directions against V1_ROUTES and probes a running instance, validating every response body against the schemas below. The business routes are documented in docs/API.md and, for resolution and passport, in docs/contracts/idauto-resolution.openapi.json; this layer leaves their requests and responses unchanged unless the caller sends an Idempotency-Key (see x-idauto-idempotency). See docs/API_V1_CONFORMANCE.md.",
+    "license": { "name": "Apache-2.0", "identifier": "Apache-2.0" }
+  },
+  "servers": [ { "url": "http://127.0.0.1:3001", "description": "Local process (IDAUTO_API_PORT), started with node reference/api-v1.js" } ],
+  "x-idauto-contract": {
+    "prefixes": ["/v1/"],
+    "implementation": "reference/api-v1.js V1_ROUTES",
+    "legacy_aliases": { "/health": "Kept unchanged inside reference/api.js (authenticated; 200 when the database answers)." }
+  },
+  "x-idauto-idempotency": {
+    "applies_to": "POST, PUT, PATCH and DELETE on every route of reference/api.js except /api/auth/* (Better Auth) and /api/ingest/observations (which already requires the header and stores keys in PostgreSQL).",
+    "header": "Idempotency-Key, 1 to 255 visible ASCII characters.",
+    "required": "No, by default (existing clients keep working). IDAUTO_REQUIRE_IDEMPOTENCY_KEY=1 makes a write without it answer 428 idempotency_key_required.",
+    "scope": "Per caller (Authorization header, else Cookie header, else client address; hashed) and per method + path.",
+    "replay": "Same key + same method, URL, Content-Type and body: the stored first response is returned with header Idempotent-Replayed: true and the operation is not repeated. 5xx, 408 and 429 answers are not stored. Set-Cookie is never replayed.",
+    "conflict": "Same key + a different request: 409 idempotency_key_reused (retryable false). Same key while the first request is still running: 409 idempotency_key_in_progress (retryable true, Retry-After: 1).",
+    "store": "In memory, per process: TTL IDAUTO_IDEMPOTENCY_TTL_SECONDS (default 86400), at most IDAUTO_IDEMPOTENCY_MAX_ENTRIES (default 10000), oldest evicted first. Not persistent across a restart."
+  },
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "operationId": "getV1Health",
+        "summary": "Liveness: the process answers. Touches no dependency.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Alive.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } }
+          },
+          "405": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/ready": {
+      "get": {
+        "operationId": "getV1Ready",
+        "summary": "Readiness: the PostgreSQL pool answers SELECT 1 and the media storage root (IDAUTO_MEDIA_STORAGE_PATH, when set) is readable and writable.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Ready.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Ready" } } }
+          },
+          "405": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "schema": { "type": "string", "pattern": "^[\\x21-\\x7e]{1,255}$" },
+        "description": "Honoured on writes of the business routes; see x-idauto-idempotency."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "FICHES v1 error envelope.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    },
+    "schemas": {
+      "Error": { "$ref": "fiches-error.schema.json" },
+      "Health": {
+        "type": "object",
+        "required": ["status"],
+        "additionalProperties": false,
+        "properties": { "status": { "const": "ok" } }
+      },
+      "Ready": {
+        "type": "object",
+        "required": ["status", "checks"],
+        "additionalProperties": false,
+        "properties": {
+          "status": { "const": "ready" },
+          "checks": {
+            "type": "object",
+            "required": ["database", "media_storage"],
+            "additionalProperties": false,
+            "properties": {
+              "database": { "const": "ok" },
+              "media_storage": { "enum": ["ok", "skipped"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}
