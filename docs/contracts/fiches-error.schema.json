@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/othoth77/fiches/main/schemas/v1/error.schema.json",
+  "title": "API error body",
+  "description": "Stable machine-readable error returned by a domain API (docs/INTEGRATION.md §API expectations). 'retryable' tells a caller whether repeating the same request with the same Idempotency-Key can succeed.",
+  "type": "object",
+  "required": ["error"],
+  "additionalProperties": false,
+  "properties": {
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]{1,63}$" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "retryable": { "type": "boolean" },
+        "request_id": { "type": "string", "maxLength": 128 },
+        "correlation_id": { "type": "string", "maxLength": 128 },
+        "details": { "type": "array", "maxItems": 50, "items": { "type": "object", "required": ["field", "issue"], "additionalProperties": false, "properties": { "field": { "type": "string" }, "issue": { "type": "string" } } } }
+      }
+    }
+  }
+}
