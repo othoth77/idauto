@@ -24,9 +24,13 @@
 //       (header Idempotent-Replayed: true) and the business operation is NOT
 //       repeated; the same key with a different body is 409
 //       idempotency_key_reused (retryable false). Keys are scoped per caller
-//       (credential, else client address) AND per method + path. The store
-//       is IN MEMORY, bounded by TTL and entry count: it is per process and
-//       does not survive a restart (documented; see docs/API_V1_CONFORMANCE.md).
+//       (the authenticated actor and organisation; on routes without
+//       authentication: credentials sent, else client address) AND per method
+//       + path. Every keyed request to an authenticated route, a replay
+//       included, passes api.js's own authentication first. The operation
+//       keeps its key when the client disconnects. The store is IN MEMORY,
+//       bounded by TTL, entry count and bytes: it is per process and does not
+//       survive a restart (documented; see docs/API_V1_CONFORMANCE.md).
 //   R2  docs/contracts/idauto-v1.openapi.json documents V1_ROUTES; the suite
 //       tests/conformance/api-v1-conformance-test.js checks both directions.
 //
@@ -60,19 +64,22 @@ var WRITE_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
 //   /api/auth/   Better Auth reads the request itself (sign-in, sign-out).
 //   /api/ingest/observations already REQUIRES Idempotency-Key and implements
 //                it persistently in PostgreSQL (reference/ingestion.js).
-var IDEMPOTENCY_EXCLUDED = [/^\/api\/auth\//, /^\/api\/ingest\/observations$/];
+//   /session     sets or clears the owner cookie, which is never replayed.
+var IDEMPOTENCY_EXCLUDED = [/^\/api\/auth\//, /^\/api\/ingest\/observations$/, /^\/session(\/|$)/];
 
 var DEFAULTS = {
   idempotencyTtlSeconds: 24 * 3600,
   idempotencyMaxEntries: 10000,
+  idempotencyMaxBytes: 64 * 1024 * 1024,   // all stored responses together
   maxStoredResponseBytes: 1024 * 1024,
   // storage.js caps uploads at 20 MB; a little headroom for multipart framing.
   maxBufferedBodyBytes: 21 * 1024 * 1024,
   readyTimeoutMs: 2000
 };
 
-// Responses that are NOT stored: a retry of these may succeed.
-function storable(status) { return status < 500 && status !== 408 && status !== 429; }
+// Responses that are NOT stored: a retry of these may succeed (401/403: once
+// the caller has signed in or been granted the right).
+function storable(status) { return status < 500 && [401, 403, 408, 429].indexOf(status) === -1; }
 
 // Never replayed: per-connection or per-response framing, and cookies (a
 // replay must not re-issue a session).
@@ -111,37 +118,51 @@ function sendError(res, status, rid, code, message, retryable, opts) {
 
 // ---------------------------------------------------------------- store (R4)
 
+// claim(key, fingerprint) is atomic: null = the key is ours, run the operation;
+// otherwise the earlier entry, or { state: 'full' }.
+// A running entry is never evicted. Over maxBytes the oldest responses are
+// dropped but their entries stay, so a retry is told that the operation is
+// done instead of running it again.
 function createMemoryIdempotencyStore(opts) {
   opts = opts || {};
   var ttlMs = 1000 * (opts.ttlSeconds || DEFAULTS.idempotencyTtlSeconds);
   var max = opts.maxEntries || DEFAULTS.idempotencyMaxEntries;
+  var maxBytes = opts.maxBytes || DEFAULTS.idempotencyMaxBytes;
   var now = opts.now || Date.now;
   var map = new Map();   // insertion order = age order
+  var bytes = 0;
 
-  function purge() {
-    var t = now();
-    map.forEach(function (v, k) { if (v.expires <= t) map.delete(k); });
-    while (map.size > max) map.delete(map.keys().next().value);
+  function sizeOf(v) { return v.response ? v.response.body.length + JSON.stringify(v.response.headers).length : 0; }
+  function drop(k) { var v = map.get(k); if (v) { bytes -= sizeOf(v); map.delete(k); } }
+  function oldestDone(withResponse) {
+    for (var e of map) if (e[1].state === 'done' && (!withResponse || e[1].response)) return e[0];
+    return null;
   }
+  function expire() { var t = now(); map.forEach(function (v, k) { if (v.expires <= t) drop(k); }); }
   return {
     kind: 'memory',
-    get: function (k) {
-      var v = map.get(k);
-      if (v && v.expires <= now()) { map.delete(k); return null; }
-      return v || null;
+    claim: function (k, fingerprint) {
+      expire();
+      if (map.has(k)) return map.get(k);
+      if (map.size >= max) {
+        var victim = oldestDone(false);
+        if (victim === null) return { state: 'full' };
+        drop(victim);
+      }
+      map.set(k, { state: 'pending', fingerprint: fingerprint, response: null, expires: now() + ttlMs });
+      return null;
     },
-    begin: function (k, fingerprint) {
-      map.delete(k);
-      map.set(k, { state: 'pending', fingerprint: fingerprint, expires: now() + ttlMs });
-      purge();
-    },
+    // response null: the operation is done, but its answer was too large to keep
     complete: function (k, fingerprint, response) {
-      map.delete(k);
-      map.set(k, { state: 'done', fingerprint: fingerprint, response: response, expires: now() + ttlMs });
-      purge();
+      drop(k);
+      var v = { state: 'done', fingerprint: fingerprint, response: response, expires: now() + ttlMs };
+      map.set(k, v);
+      bytes += sizeOf(v);
+      while (bytes > maxBytes) { var o = map.get(oldestDone(true)); bytes -= sizeOf(o); o.response = null; }
     },
-    release: function (k) { map.delete(k); },
-    size: function () { return map.size; }
+    release: drop,
+    size: function () { return map.size; },
+    bytes: function () { return bytes; }
   };
 }
 
@@ -152,12 +173,18 @@ function clientAddress(req) {
   return typeof real === 'string' && real ? real : (req.socket && req.socket.remoteAddress) || '';
 }
 
-// Who is calling: the credential if there is one, else the client address.
-// Hashed — no credential is ever kept in the store.
+// Who is calling a route WITHOUT authentication: whatever credentials were
+// sent (both headers), else the client address. Hashed: none is kept.
 function callerScope(req) {
-  if (typeof req.headers.authorization === 'string' && req.headers.authorization) return sha256('auth:' + req.headers.authorization);
-  if (typeof req.headers.cookie === 'string' && req.headers.cookie) return sha256('cookie:' + req.headers.cookie);
-  return sha256('ip:' + clientAddress(req));
+  var a = req.headers.authorization || '', c = req.headers.cookie || '';
+  return sha256(a || c ? 'sent:' + JSON.stringify([a, c]) : 'ip:' + clientAddress(req));
+}
+
+// The headers a handler reads besides the body, so another value is another request.
+function requestFingerprint(req, body) {
+  var own = Object.keys(req.headers).filter(function (k) { return k === 'content-type' || k.indexOf('x-idauto-') === 0; }).sort()
+    .map(function (k) { return [k, req.headers[k]]; });
+  return sha256(req.method + ' ' + req.url + '\n' + JSON.stringify(own) + '\n' + sha256(body));
 }
 
 function readWholeBody(req, cap) {
@@ -170,6 +197,9 @@ function readWholeBody(req, cap) {
     });
     req.on('end', function () { resolve(over ? null : Buffer.concat(chunks)); });
     req.on('error', reject);
+    // the client left before the request was complete (perhaps while it was being authenticated)
+    req.on('close', function () { reject(new Error('request aborted')); });
+    if (req.destroyed) reject(new Error('request aborted'));
   });
 }
 
@@ -186,7 +216,10 @@ function replayableRequest(req, body) {
   return r;
 }
 
-// Records what api.js writes, without changing it.
+// Records what api.js writes, without changing it. onDone runs when api.js ends
+// the response, also when the client is gone by then: the operation went on, and
+// its result is what the retry needs. If the response never ends, the outcome is
+// unknown and the key stays "in progress" until its TTL.
 function captureResponse(res, maxBytes, onDone) {
   var chunks = [], size = 0, overflow = false, headHeaders = {}, settled = false;
   var origWriteHead = res.writeHead, origWrite = res.write, origEnd = res.end;
@@ -216,7 +249,6 @@ function captureResponse(res, maxBytes, onDone) {
     }
     return out;
   };
-  res.on('close', function () { if (!settled) { settled = true; onDone(null); } });
 }
 
 // ---------------------------------------------------------------- readiness (R5)
@@ -257,12 +289,21 @@ function envInt(name, dflt) { var n = parseInt(process.env[name] || '', 10); ret
 
 function wrap(inner, opts) {
   opts = opts || {};
+  // authorize(req, pathname) -> { public: true } | { denied: {status, headers, body} } | { actor, allowed }
+  // `actor` scopes the key; `allowed` false = the route is closed to this caller now, so no replay.
+  var authorize = opts.authorize;
+  if (typeof authorize !== 'function') throw new Error('api-v1: wrap() needs opts.authorize');
   var requireKey = opts.requireIdempotencyKey !== undefined ? !!opts.requireIdempotencyKey : envFlag('IDAUTO_REQUIRE_IDEMPOTENCY_KEY');
-  var store = opts.store || createMemoryIdempotencyStore({
+  var limits = {
     ttlSeconds: opts.idempotencyTtlSeconds || envInt('IDAUTO_IDEMPOTENCY_TTL_SECONDS', DEFAULTS.idempotencyTtlSeconds),
     maxEntries: opts.idempotencyMaxEntries || envInt('IDAUTO_IDEMPOTENCY_MAX_ENTRIES', DEFAULTS.idempotencyMaxEntries),
+    maxBytes: opts.idempotencyMaxBytes || envInt('IDAUTO_IDEMPOTENCY_MAX_BYTES', DEFAULTS.idempotencyMaxBytes),
     now: opts.now
-  });
+  };
+  var store = opts.store || createMemoryIdempotencyStore(limits);
+  // Callers of routes without authentication get a tenth of the space, apart: they can never push out the others' entries.
+  var publicStore = opts.publicStore || createMemoryIdempotencyStore(Object.assign({}, limits, {
+    maxEntries: Math.ceil(limits.maxEntries / 10), maxBytes: Math.ceil(limits.maxBytes / 10) }));
   var checks = opts.readinessChecks || defaultReadinessChecks();
   var readyTimeout = opts.readyTimeoutMs || DEFAULTS.readyTimeoutMs;
   var maxStored = opts.maxStoredResponseBytes || DEFAULTS.maxStoredResponseBytes;
@@ -288,29 +329,36 @@ function wrap(inner, opts) {
     if (!/^[\x21-\x7e]{1,255}$/.test(key)) {
       return sendError(res, 400, rid, 'invalid_idempotency_key', 'Idempotency-Key must be 1 to 255 visible ASCII characters', false, { details: [{ field: 'Idempotency-Key', issue: 'invalid' }] });
     }
+    var who = await authorize(req, pathname);
+    if (who.denied) { res.writeHead(who.denied.status, who.denied.headers); return res.end(who.denied.body); }
+    var keys = who.public ? publicStore : store;
     var body = await readWholeBody(req, maxBody);
     if (body === null) return sendError(res, 413, rid, 'payload_too_large', 'request body too large', false);
-    var storeKey = sha256(callerScope(req) + '\n' + req.method + ' ' + pathname + '\n' + key);
-    var fingerprint = sha256(req.method + ' ' + req.url + '\n' + (req.headers['content-type'] || '') + '\n' + body.toString('base64'));
-    var prior = await store.get(storeKey);
+    var storeKey = sha256((who.public ? callerScope(req) : 'actor:' + who.actor) + '\n' + req.method + ' ' + pathname + '\n' + key);
+    var fingerprint = requestFingerprint(req, body);
+    var prior = await keys.claim(storeKey, fingerprint);
     if (prior) {
+      if (prior.state === 'full') {
+        return sendError(res, 503, rid, 'idempotency_store_full', 'too many writes are in progress', true, { headers: { 'Retry-After': '1' } });
+      }
+      if (!who.public && !who.allowed) return sendError(res, 403, rid, 'forbidden', 'this route is no longer available to this caller', false);
       if (prior.fingerprint !== fingerprint) {
         return sendError(res, 409, rid, 'idempotency_key_reused', 'this Idempotency-Key was already used with a different request', false, { details: [{ field: 'Idempotency-Key', issue: 'reused_with_different_request' }] });
       }
       if (prior.state === 'pending') {
         return sendError(res, 409, rid, 'idempotency_key_in_progress', 'a request with this Idempotency-Key is still being processed', true, { headers: { 'Retry-After': '1' } });
       }
-      var h = {};
-      Object.keys(prior.response.headers).forEach(function (k) { h[k] = prior.response.headers[k]; });
-      h['idempotent-replayed'] = 'true';
+      if (!prior.response) {
+        return sendError(res, 409, rid, 'idempotency_result_unavailable', 'this request was already completed; its stored response is no longer available', false);
+      }
+      var h = Object.assign({}, prior.response.headers, { 'idempotent-replayed': 'true' });
       res.writeHead(prior.response.status, h);
       return res.end(prior.response.body);
     }
-    await store.begin(storeKey, fingerprint);
     captureResponse(res, maxStored, function (captured) {
       Promise.resolve().then(function () {
-        if (captured && captured.body !== null && storable(captured.status)) return store.complete(storeKey, fingerprint, captured);
-        return store.release(storeKey);
+        if (!storable(captured.status)) return keys.release(storeKey);
+        return keys.complete(storeKey, fingerprint, captured.body === null ? null : captured);
       }).catch(function () {});
     });
     return inner(replayableRequest(req, body), res);
@@ -334,12 +382,35 @@ function wrap(inner, opts) {
   };
 }
 
+// api.js's own authentication and scope table, asked before a keyed write is
+// looked up. Its 401/403 answer is passed on as it is. (api.js authenticates
+// the request again when it runs it, so a keyed write logs two decisions.)
+function apiAuthorizer(api) {
+  var hasScope = require('./identity.js').principalHasScope;
+  return async function (req, pathname) {
+    // Paths outside the authenticated route table (public deposits, assets, unknown paths): api.js decides alone.
+    if (!api._allRoutes.some(function (r) { return r.pattern.test(pathname); })) return { public: true };
+    var denied = { status: 401, headers: {}, body: '' };
+    var asked = Object.create(req);   // api.js writes the identity on its request object
+    var ok = await api._authenticate(asked, {
+      writeHead: function (status, headers) { denied.status = status; denied.headers = headers; },
+      end: function (body) { denied.body = body; }
+    });
+    if (!ok) return { denied: denied };
+    var p = asked.principal;
+    var route = api._routeScopes.filter(function (r) { return r.method === req.method && r.pattern.test(pathname); })[0];
+    return { actor: JSON.stringify([p.kind, asked.mythosIdentity, p.org_id]),
+      allowed: p.kind !== 'organisation' || !!(route && hasScope(p, route.scope)) };
+  };
+}
+
 // The api.js server, wrapped.
 function createServer(opts) {
-  var base = require('./api.js').createServer();
+  var api = require('./api.js');
+  var base = api.createServer();
   var inner = base.listeners('request')[0];
   base.removeAllListeners('request');
-  base.on('request', wrap(inner, opts));
+  base.on('request', wrap(inner, Object.assign({ authorize: apiAuthorizer(api) }, opts)));
   return base;
 }
 

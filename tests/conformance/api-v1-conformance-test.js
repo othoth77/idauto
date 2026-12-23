@@ -15,6 +15,8 @@
  *      readiness answers 503 with the real checks when PostgreSQL is absent;
  *   3. BACKWARD COMPATIBILITY — the same requests to reference/api.js alone
  *      and to the wrapped server get byte-identical answers;
+ *   3b. R4 THROUGH THE REAL api.js — its own authentication and scope table
+ *      decide before any replay: revoked credential, withdrawn scope, anonymous;
  *   4. R4 IDEMPOTENCY — replay without repeating the operation, 409 on reuse
  *      with another body, scoping per caller and per route, no storage of
  *      5xx/429, in-flight conflict, TTL and size bounds, the off-by-default
@@ -149,9 +151,9 @@ async function main() {
   var wrappedReal = v1.createServer();   // default readiness checks, no database configured
   await new Promise(function (r) { wrappedReal.listen(0, '127.0.0.1', r); });
   var okChecks = { database: function () { return Promise.resolve('ok'); }, media_storage: function () { return 'skipped'; } };
-  var readyOk = await listen(v1.wrap(plain.listeners('request')[0], { readinessChecks: okChecks }));
+  var readyOk = await listen(v1.wrap(plain.listeners('request')[0], { authorize: function () { return { public: true }; }, readinessChecks: okChecks }));
   var hang = { database: function () { return new Promise(function () {}); }, media_storage: function () { return 'ok'; } };
-  var readyHang = await listen(v1.wrap(plain.listeners('request')[0], { readinessChecks: hang, readyTimeoutMs: 100 }));
+  var readyHang = await listen(v1.wrap(plain.listeners('request')[0], { authorize: function () { return { public: true }; }, readinessChecks: hang, readyTimeoutMs: 100 }));
 
   var health = ops.filter(function (o) { return o.op.operationId === 'getV1Health'; })[0];
   var ready = ops.filter(function (o) { return o.op.operationId === 'getV1Ready'; })[0];
@@ -221,16 +223,40 @@ async function main() {
   r = await request(wrappedReal, 'GET', '/health');
   ok(r.status === 401 && typeof r.body.error === 'string', 'legacy /health is still served by api.js, legacy error shape unchanged');
 
-  // Through the REAL api.js: a retried write is answered from the store.
-  var k = 'real-' + Date.now();
-  var w1 = await request(wrappedReal, 'POST', '/api/vehicles', { 'Idempotency-Key': k }, { vin: 'X' });
-  var w2 = await request(wrappedReal, 'POST', '/api/vehicles', { 'Idempotency-Key': k }, { vin: 'X' });
-  var base = await request(plain, 'POST', '/api/vehicles', {}, { vin: 'X' });
-  ok(w1.status === base.status && w1.raw.equals(base.raw), 'real api.js: a keyed write gets the same answer as an unkeyed one (' + w1.status + ')');
+  /* =================================================================== */
+  say('3b. R4 — THROUGH THE REAL api.js: AUTHENTICATION AND SCOPE BEFORE A REPLAY');
+  var identity = require(path.join(BASE, 'reference', 'identity.js'));
+  function identities(map) { process.env.IDAUTO_ADMIN_IDENTITIES = JSON.stringify(map); identity.clearIdentityCache(); }
+  var ORG = { actor_ref: 'svc_test', org_id: 3, scopes: ['vehicle:write'] };
+  identities({ 'tok-admin': 'usr_test', 'tok-org': ORG });
+  var admin = { Authorization: 'Bearer tok-admin', 'Idempotency-Key': 'real-1' };
+  var org = { Authorization: 'Bearer tok-org', 'Idempotency-Key': 'real-1' };
+  var w1 = await request(wrappedReal, 'POST', '/api/vehicles', admin, 'not json');
+  var w2 = await request(wrappedReal, 'POST', '/api/vehicles', admin, 'not json');
+  var base = await request(plain, 'POST', '/api/vehicles', { Authorization: 'Bearer tok-admin' }, 'not json');
+  ok(base.status === 400 && w1.status === base.status && w1.raw.equals(base.raw), 'real api.js: a keyed write gets the same answer as an unkeyed one (' + w1.status + ')');
   ok(w2.status === w1.status && w2.raw.equals(w1.raw) && w2.headers['idempotent-replayed'] === 'true', 'real api.js: the retry is the stored first answer (Idempotent-Replayed: true)');
-  var w3 = await request(wrappedReal, 'POST', '/api/vehicles', { 'Idempotency-Key': k }, { vin: 'Y' });
+  var w3 = await request(wrappedReal, 'POST', '/api/vehicles', admin, 'not json either');
   ok(w3.status === 409, 'real api.js: same key, other body -> 409');
   isFiches(w3, 'idempotency_key_reused', false, 'real api.js 409');
+  await request(wrappedReal, 'POST', '/api/vehicles', org, 'not json');
+  var o2 = await request(wrappedReal, 'POST', '/api/vehicles', org, 'not json');
+  ok(o2.headers['idempotent-replayed'] === 'true', 'real api.js: an organisation credential with the scope gets its replay');
+
+  identities({ 'tok-org': Object.assign({}, ORG, { scopes: ['vehicle:read'] }) });
+  var gone = await request(wrappedReal, 'POST', '/api/vehicles', admin, 'not json');
+  var goneBase = await request(plain, 'POST', '/api/vehicles', { Authorization: 'Bearer tok-admin' }, 'not json');
+  ok(gone.status === 401 && gone.raw.equals(goneBase.raw) && !gone.headers['idempotent-replayed'], 'real api.js: a revoked credential gets the usual 401, never the stored answer');
+  var o3 = await request(wrappedReal, 'POST', '/api/vehicles', org, 'not json');
+  ok(o3.status === 403 && !o3.headers['idempotent-replayed'], 'real api.js: scope withdrawn -> 403, never the stored answer');
+  isFiches(o3, 'forbidden', false, 'scope withdrawn');
+  identities({ 'tok-new': 'usr_test' });
+  var rot = await request(wrappedReal, 'POST', '/api/vehicles', { Authorization: 'Bearer tok-new', 'Idempotency-Key': 'real-1' }, 'not json');
+  ok(rot.headers['idempotent-replayed'] === 'true', 'real api.js: the key belongs to the actor, so a retry after a new credential is a replay');
+  var an1 = await request(wrappedReal, 'POST', '/api/vehicles', { 'Idempotency-Key': 'anon' }, 'not json');
+  var an2 = await request(wrappedReal, 'POST', '/api/vehicles', { 'Idempotency-Key': 'anon' }, 'not json');
+  ok(an1.status === 401 && an2.status === 401 && !an2.headers['idempotent-replayed'], 'real api.js: a 401 is never stored');
+  delete process.env.IDAUTO_ADMIN_IDENTITIES; identity.clearIdentityCache();
 
   [plain, wrappedReal, readyOk, readyHang].forEach(function (s) { s.close(); });
 
@@ -258,7 +284,18 @@ async function main() {
       if (mode === 'hold') holds.push(answer); else answer();
     });
   }
-  var srv = await listen(v1.wrap(inner, { now: function () { return clock; }, idempotencyTtlSeconds: 60, idempotencyMaxEntries: 3 }));
+  // stands in for api.js's authentication: /public/ is open, elsewhere the credential names the actor
+  var revoked = {};
+  function authorize(req, pathname) {
+    var c = req.headers.authorization;
+    if (pathname.indexOf('/public/') === 0) return { public: true };
+    if (!c || revoked[c]) return { denied: { status: 401, headers: { 'Content-Type': 'application/json' }, body: '{"error":"unauthorized"}' } };
+    return { actor: c, allowed: true };
+  }
+  function layer(o) { return listen(v1.wrap(inner, Object.assign({ authorize: authorize }, o))); }
+  var noAuth = null; try { v1.wrap(inner, {}); } catch (e) { noAuth = e; }
+  ok(noAuth, 'wrap() refuses to work without an authorizer');
+  var srv = await layer({ now: function () { return clock; }, idempotencyTtlSeconds: 60, idempotencyMaxEntries: 3 });
   var A = { Authorization: 'Bearer caller-a' }, B = { Authorization: 'Bearer caller-b' };
   function H(base, key) { return Object.assign({ 'Idempotency-Key': key }, base); }
 
@@ -280,9 +317,16 @@ async function main() {
   ok(x6.status === 201 && calls === 3, 'the same caller and key on another route is a separate scope');
   var x7 = await request(srv, 'PATCH', '/api/vehicles', H(A, 'k1'), { vin: 'V1' });
   ok(x7.status === 201 && calls === 4, 'the same caller, key and path with another method is a separate scope');
-  var anon1 = await request(srv, 'DELETE', '/api/x', { 'Idempotency-Key': 'ip', 'X-Real-IP': '192.0.2.1' });
-  var anon2 = await request(srv, 'DELETE', '/api/x', { 'Idempotency-Key': 'ip', 'X-Real-IP': '192.0.2.2' });
+  var anon1 = await request(srv, 'DELETE', '/public/x', { 'Idempotency-Key': 'ip', 'X-Real-IP': '192.0.2.1' });
+  var anon2 = await request(srv, 'DELETE', '/public/x', { 'Idempotency-Key': 'ip', 'X-Real-IP': '192.0.2.2' });
   ok(anon1.status === 201 && anon2.status === 201 && calls === 6, 'without a credential the client address scopes the key');
+
+  var alice = await request(srv, 'POST', '/public/deposit', { 'Idempotency-Key': 'ck', Authorization: 'Basic shared', Cookie: 's=alice' }, {});
+  var bob = await request(srv, 'POST', '/public/deposit', { 'Idempotency-Key': 'ck', Authorization: 'Basic shared', Cookie: 's=bob' }, {});
+  ok(alice.status === 201 && bob.status === 201 && calls === 8 && !bob.headers['idempotent-replayed'], 'same Authorization, other cookie: a separate scope');
+  var meta1 = await request(srv, 'POST', '/api/photos', Object.assign({ 'X-IDauto-Photo-Meta': '1' }, H(A, 'pm')), {});
+  var meta2 = await request(srv, 'POST', '/api/photos', Object.assign({ 'X-IDauto-Photo-Meta': '2' }, H(A, 'pm')), {});
+  ok(meta1.status === 201 && meta2.status === 409 && calls === 9, 'same key, other X-IDauto-* header -> 409 (handlers read them)');
 
   calls = 0;
   var n1 = await request(srv, 'POST', '/api/vehicles', A, { vin: 'V1' });
@@ -331,34 +375,80 @@ async function main() {
   var after = await request(srv, 'POST', '/api/vehicles', H(A, 'h'), { h: 1 });
   ok(firstRes.status === 201 && after.headers['idempotent-replayed'] === 'true' && calls === 1, 'after it finishes, the retry is replayed');
 
+  // the client disconnects while the operation runs
+  function abandon(server, p, headers) {
+    return new Promise(function (resolve) {
+      var q = http.request({ hostname: '127.0.0.1', port: server.address().port, path: p, method: 'POST', headers: Object.assign({ 'Content-Length': 2, 'Content-Type': 'application/json' }, headers) });
+      q.on('error', function () {}); q.on('close', function () { setTimeout(resolve, 50); });
+      q.end('{}');
+      var had = holds.length;
+      (function wait() { if (holds.length > had) q.destroy(); else setTimeout(wait, 5); })();
+    });
+  }
+  mode = 'hold'; calls = 0;
+  await abandon(srv, '/api/vehicles', H(A, 'gone'));
+  var running = await Promise.race([request(srv, 'POST', '/api/vehicles', H(A, 'gone'), Buffer.from('{}')),
+    new Promise(function (res) { setTimeout(function () { res({ status: 'none: the retry was run', headers: {} }); }, 2000); })]);
+  ok(running.status === 409 && calls === 1, 'client gone, operation still running: the retry gets 409, the operation is not run again');
+  isFiches(running, 'idempotency_key_in_progress', true, 'client gone');
+  mode = 'ok'; while (holds.length) holds.shift()();
+  var found = await request(srv, 'POST', '/api/vehicles', H(A, 'gone'), Buffer.from('{}'));
+  ok(found.status === 201 && found.headers['idempotent-replayed'] === 'true' && found.body.created === 1 && calls === 1, 'client gone, operation finished: the retry gets its stored result');
+
+  calls = 0;
+  await request(srv, 'POST', '/api/vehicles', H(A, 'rv'), {});
+  revoked[A.Authorization] = true;
+  var rv = await request(srv, 'POST', '/api/vehicles', H(A, 'rv'), {});
+  ok(rv.status === 401 && !rv.headers['idempotent-replayed'] && calls === 1, 'credential revoked: 401, neither replayed nor run');
+  delete revoked[A.Authorization];
+  ok((await request(srv, 'POST', '/api/vehicles', H(A, 'rv'), {})).headers['idempotent-replayed'] === 'true', 'credential valid again: replayed');
+  for (var j = 0; j < 5; j++) {
+    await request(srv, 'POST', '/api/vehicles', { 'Idempotency-Key': 'junk' + j }, {});
+    await request(srv, 'POST', '/public/deposit', { 'Idempotency-Key': 'junk' + j }, {});
+  }
+  ok((await request(srv, 'POST', '/api/vehicles', H(A, 'rv'), {})).headers['idempotent-replayed'] === 'true', 'callers without a credential cannot push out an entry');
+
+  mode = 'hold'; calls = 0;
+  var full = await layer({ idempotencyMaxEntries: 1 });
+  var held = request(full, 'POST', '/api/vehicles', H(A, 'f1'), {});
+  while (!holds.length) await new Promise(function (res) { setTimeout(res, 5); });
+  var f2 = await request(full, 'POST', '/api/vehicles', H(B, 'f2'), {});
+  ok(f2.status === 503 && calls === 1, 'a running entry is never evicted: a full store answers 503 before the operation');
+  isFiches(f2, 'idempotency_store_full', true, '503 full');
+  mode = 'ok'; holds.shift()(); await held; full.close();
+
   calls = 0;
   await request(srv, 'POST', '/api/vehicles', H(A, 'ttl'), {});
   clock += 61 * 1000;
   var t2 = await request(srv, 'POST', '/api/vehicles', H(A, 'ttl'), {});
   ok(calls === 2 && !t2.headers['idempotent-replayed'], 'after the TTL the key is forgotten');
   var store = v1.createMemoryIdempotencyStore({ maxEntries: 3, ttlSeconds: 60, now: function () { return 0; } });
-  ['a', 'b', 'c', 'd'].forEach(function (s) { store.complete(s, 'f', { status: 200, headers: {}, body: Buffer.alloc(0) }); });
-  ok(store.size() === 3 && store.get('a') === null && store.get('d') !== null, 'the store is bounded: the oldest entry is evicted first');
-  ok(v1._storable(201) && v1._storable(409) && !v1._storable(500) && !v1._storable(503) && !v1._storable(429) && !v1._storable(408), 'storable statuses: < 500 except 408 and 429');
+  ['a', 'b', 'c'].forEach(function (s) { store.claim(s, 'f'); store.complete(s, 'f', { status: 200, headers: {}, body: Buffer.alloc(0) }); });
+  ok(store.claim('d', 'f') === null && store.size() === 3 && store.claim('b', 'f').state === 'done' && store.claim('a', 'f') === null, 'the store is bounded: the oldest finished entry is evicted first');
+  store = v1.createMemoryIdempotencyStore({ maxBytes: 250 });
+  ['a', 'b', 'c'].forEach(function (s) { store.claim(s, 'f'); store.complete(s, 'f', { status: 200, headers: {}, body: Buffer.alloc(98) }); });
+  ok(store.bytes() === 200 && store.size() === 3 && store.claim('a', 'f').response === null && store.claim('c', 'f').response, 'over the byte limit the oldest response is dropped, its entry stays');
+  ok(v1._storable(201) && v1._storable(409) && !v1._storable(500) && !v1._storable(503) && !v1._storable(429) && !v1._storable(408) && !v1._storable(401) && !v1._storable(403), 'storable statuses: < 500 except 401, 403, 408 and 429');
 
-  var big = await listen(v1.wrap(inner, { maxBufferedBodyBytes: 1000 }));
+  var big = await listen(v1.wrap(inner, { authorize: authorize, maxBufferedBodyBytes: 1000 }));
   calls = 0;
   var tb = await request(big, 'POST', '/api/vehicles', H(A, 'big'), Buffer.alloc(2000));
   ok(tb.status === 413 && calls === 0, 'a keyed body above the buffer cap -> 413 before the handler');
   isFiches(tb, 'payload_too_large', false, '413');
   big.close();
-  var small = await listen(v1.wrap(inner, { maxStoredResponseBytes: 5 }));
+  var small = await listen(v1.wrap(inner, { authorize: authorize, maxStoredResponseBytes: 5 }));
   calls = 0;
   await request(small, 'POST', '/api/vehicles', H(A, 'sm'), {});
-  await request(small, 'POST', '/api/vehicles', H(A, 'sm'), {});
-  ok(calls === 2, 'a response too large to store is not stored (the key is released)');
+  var sm = await request(small, 'POST', '/api/vehicles', H(A, 'sm'), {});
+  ok(calls === 1 && sm.status === 409, 'a response too large to store: the retry is told so, the operation is not repeated');
+  isFiches(sm, 'idempotency_result_unavailable', false, '409 result unavailable');
   small.close();
   srv.close();
 
   /* =================================================================== */
   say('5. R4 — THE "REQUIRED" SWITCH IS OFF BY DEFAULT');
   calls = 0;
-  var req1 = await listen(v1.wrap(inner, { requireIdempotencyKey: true }));
+  var req1 = await listen(v1.wrap(inner, { authorize: authorize, requireIdempotencyKey: true }));
   var q = await request(req1, 'POST', '/api/vehicles', A, {});
   ok(q.status === 428 && calls === 0, 'switch on: a write without a key -> 428, handler not reached');
   isFiches(q, 'idempotency_key_required', false, '428');
@@ -370,12 +460,12 @@ async function main() {
   ok(q.status === 201, 'switch on: a keyed write passes');
   req1.close();
   process.env.IDAUTO_REQUIRE_IDEMPOTENCY_KEY = '1';
-  var envOn = await listen(v1.wrap(inner, {}));
+  var envOn = await listen(v1.wrap(inner, { authorize: authorize }));
   q = await request(envOn, 'PUT', '/api/vehicles/1', A, {});
   ok(q.status === 428, 'IDAUTO_REQUIRE_IDEMPOTENCY_KEY=1 turns it on');
   envOn.close();
   delete process.env.IDAUTO_REQUIRE_IDEMPOTENCY_KEY;
-  var envOff = await listen(v1.wrap(inner, {}));
+  var envOff = await listen(v1.wrap(inner, { authorize: authorize }));
   calls = 0;
   q = await request(envOff, 'PUT', '/api/vehicles/1', A, {});
   ok(q.status === 201 && calls === 1, 'default (unset): a write without a key passes, as before');
