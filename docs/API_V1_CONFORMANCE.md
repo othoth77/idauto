@@ -33,8 +33,10 @@ compared byte for byte; the idempotency rules below.
 - Key: 1–255 visible ASCII characters, otherwise `400 invalid_idempotency_key`.
 - **Authentication first.** On a route of `api.js`'s authenticated table every
   keyed request, a replay included, passes `api.js`'s own authentication before
-  the body is read; its `401`/`403` answer is passed on. A replay also needs the
-  route's scope, otherwise `403 forbidden`. Such a request is authenticated
+  the body is read; its `401`/`403` answer is passed on. A replay also needs
+  every scope the caller had when the first request ran, otherwise `403
+  forbidden`: handlers check more than their route's scope (`/api/resolve/vin`
+  also asks for `vin:search`). The scopes are kept with the entry, not in the key. Such a request is authenticated
   again when `api.js` runs it, so it logs two `auth` decisions.
 - Scope: the caller + method + path. The caller is the authenticated actor and
   organisation, so a retry after a new sign-in is still a replay. On routes
@@ -45,7 +47,8 @@ compared byte for byte; the idempotency rules below.
   the business operation is not repeated. `Set-Cookie` is never replayed.
 - Same key + a different request: `409 idempotency_key_reused`, `retryable:false`.
 - Same key while the first request is still running: `409
-  idempotency_key_in_progress`, `retryable:true`, `Retry-After: 1`. This also
+  idempotency_key_in_progress`, `retryable:true`. `Retry-After` is the time it
+  has already run (at least 1 s, at most until the key expires). This also
   holds when the first client has disconnected: the operation goes on, and its
   result is stored for the retry. An operation that never ends its response keeps
   the key in progress until the TTL, because its outcome is unknown.

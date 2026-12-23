@@ -27,7 +27,8 @@
 //       (the authenticated actor and organisation; on routes without
 //       authentication: credentials sent, else client address) AND per method
 //       + path. Every keyed request to an authenticated route, a replay
-//       included, passes api.js's own authentication first. The operation
+//       included, passes api.js's own authentication first, and a replay needs
+//       every scope the caller had when the first request ran. The operation
 //       keeps its key when the client disconnects. The store is IN MEMORY,
 //       bounded by TTL, entry count and bytes: it is per process and does not
 //       survive a restart (documented; see docs/API_V1_CONFORMANCE.md).
@@ -49,6 +50,7 @@ var url = require('url');
 var crypto = require('crypto');
 var fs = require('fs');
 var Readable = require('stream').Readable;
+var principalHasScope = require('./identity.js').principalHasScope;
 
 // The routes this layer implements. docs/contracts/idauto-v1.openapi.json
 // documents exactly these; the conformance suite checks both directions.
@@ -141,7 +143,7 @@ function createMemoryIdempotencyStore(opts) {
   function expire() { var t = now(); map.forEach(function (v, k) { if (v.expires <= t) drop(k); }); }
   return {
     kind: 'memory',
-    claim: function (k, fingerprint) {
+    claim: function (k, fingerprint, scopes) {
       expire();
       if (map.has(k)) return map.get(k);
       if (map.size >= max) {
@@ -149,13 +151,13 @@ function createMemoryIdempotencyStore(opts) {
         if (victim === null) return { state: 'full' };
         drop(victim);
       }
-      map.set(k, { state: 'pending', fingerprint: fingerprint, response: null, expires: now() + ttlMs });
+      map.set(k, { state: 'pending', fingerprint: fingerprint, scopes: scopes, response: null, since: now(), expires: now() + ttlMs });
       return null;
     },
     // response null: the operation is done, but its answer was too large to keep
-    complete: function (k, fingerprint, response) {
+    complete: function (k, fingerprint, response, scopes) {
       drop(k);
-      var v = { state: 'done', fingerprint: fingerprint, response: response, expires: now() + ttlMs };
+      var v = { state: 'done', fingerprint: fingerprint, scopes: scopes, response: response, expires: now() + ttlMs };
       map.set(k, v);
       bytes += sizeOf(v);
       while (bytes > maxBytes) { var o = map.get(oldestDone(true)); bytes -= sizeOf(o); o.response = null; }
@@ -289,8 +291,9 @@ function envInt(name, dflt) { var n = parseInt(process.env[name] || '', 10); ret
 
 function wrap(inner, opts) {
   opts = opts || {};
-  // authorize(req, pathname) -> { public: true } | { denied: {status, headers, body} } | { actor, allowed }
-  // `actor` scopes the key; `allowed` false = the route is closed to this caller now, so no replay.
+  // authorize(req, pathname) -> { public: true } | { denied: {status, headers, body} } | { actor, scopes }
+  // `actor` is part of the key. `scopes` are kept with the entry, not in the key: a replay needs all of them again,
+  // because handlers check more than the scope of their route (POST /api/resolve/vin also asks for vin:search).
   var authorize = opts.authorize;
   if (typeof authorize !== 'function') throw new Error('api-v1: wrap() needs opts.authorize');
   var requireKey = opts.requireIdempotencyKey !== undefined ? !!opts.requireIdempotencyKey : envFlag('IDAUTO_REQUIRE_IDEMPOTENCY_KEY');
@@ -306,6 +309,7 @@ function wrap(inner, opts) {
     maxEntries: Math.ceil(limits.maxEntries / 10), maxBytes: Math.ceil(limits.maxBytes / 10) }));
   var checks = opts.readinessChecks || defaultReadinessChecks();
   var readyTimeout = opts.readyTimeoutMs || DEFAULTS.readyTimeoutMs;
+  var now = opts.now || Date.now;
   var maxStored = opts.maxStoredResponseBytes || DEFAULTS.maxStoredResponseBytes;
   var maxBody = opts.maxBufferedBodyBytes || DEFAULTS.maxBufferedBodyBytes;
 
@@ -336,17 +340,22 @@ function wrap(inner, opts) {
     if (body === null) return sendError(res, 413, rid, 'payload_too_large', 'request body too large', false);
     var storeKey = sha256((who.public ? callerScope(req) : 'actor:' + who.actor) + '\n' + req.method + ' ' + pathname + '\n' + key);
     var fingerprint = requestFingerprint(req, body);
-    var prior = await keys.claim(storeKey, fingerprint);
+    var prior = await keys.claim(storeKey, fingerprint, who.scopes);
     if (prior) {
       if (prior.state === 'full') {
         return sendError(res, 503, rid, 'idempotency_store_full', 'too many writes are in progress', true, { headers: { 'Retry-After': '1' } });
       }
-      if (!who.public && !who.allowed) return sendError(res, 403, rid, 'forbidden', 'this route is no longer available to this caller', false);
+      if (!who.public && !prior.scopes.every(function (s) { return principalHasScope(who, s); })) {
+        return sendError(res, 403, rid, 'forbidden', 'this caller no longer has every right the first request had', false);
+      }
       if (prior.fingerprint !== fingerprint) {
         return sendError(res, 409, rid, 'idempotency_key_reused', 'this Idempotency-Key was already used with a different request', false, { details: [{ field: 'Idempotency-Key', issue: 'reused_with_different_request' }] });
       }
       if (prior.state === 'pending') {
-        return sendError(res, 409, rid, 'idempotency_key_in_progress', 'a request with this Idempotency-Key is still being processed', true, { headers: { 'Retry-After': '1' } });
+        // Wait as long again as it has already run, at most until the key expires: 1 s for a fresh request, and no
+        // polling every second for one whose result never comes.
+        var wait = Math.max(1, Math.ceil(Math.min(now() - prior.since, prior.expires - now()) / 1000));
+        return sendError(res, 409, rid, 'idempotency_key_in_progress', 'a request with this Idempotency-Key is still being processed', true, { headers: { 'Retry-After': String(wait) } });
       }
       if (!prior.response) {
         return sendError(res, 409, rid, 'idempotency_result_unavailable', 'this request was already completed; its stored response is no longer available', false);
@@ -358,7 +367,7 @@ function wrap(inner, opts) {
     captureResponse(res, maxStored, function (captured) {
       Promise.resolve().then(function () {
         if (!storable(captured.status)) return keys.release(storeKey);
-        return keys.complete(storeKey, fingerprint, captured.body === null ? null : captured);
+        return keys.complete(storeKey, fingerprint, captured.body === null ? null : captured, who.scopes);
       }).catch(function () {});
     });
     return inner(replayableRequest(req, body), res);
@@ -382,11 +391,10 @@ function wrap(inner, opts) {
   };
 }
 
-// api.js's own authentication and scope table, asked before a keyed write is
+// api.js's own authentication, asked before a keyed write is
 // looked up. Its 401/403 answer is passed on as it is. (api.js authenticates
 // the request again when it runs it, so a keyed write logs two decisions.)
 function apiAuthorizer(api) {
-  var hasScope = require('./identity.js').principalHasScope;
   return async function (req, pathname) {
     // Paths outside the authenticated route table (public deposits, assets, unknown paths): api.js decides alone.
     if (!api._allRoutes.some(function (r) { return r.pattern.test(pathname); })) return { public: true };
@@ -398,9 +406,7 @@ function apiAuthorizer(api) {
     });
     if (!ok) return { denied: denied };
     var p = asked.principal;
-    var route = api._routeScopes.filter(function (r) { return r.method === req.method && r.pattern.test(pathname); })[0];
-    return { actor: JSON.stringify([p.kind, asked.mythosIdentity, p.org_id]),
-      allowed: p.kind !== 'organisation' || !!(route && hasScope(p, route.scope)) };
+    return { actor: JSON.stringify([p.kind, asked.mythosIdentity, p.org_id]), scopes: p.scopes };
   };
 }
 

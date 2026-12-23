@@ -250,6 +250,27 @@ async function main() {
   var o3 = await request(wrappedReal, 'POST', '/api/vehicles', org, 'not json');
   ok(o3.status === 403 && !o3.headers['idempotent-replayed'], 'real api.js: scope withdrawn -> 403, never the stored answer');
   isFiches(o3, 'forbidden', false, 'scope withdrawn');
+  // POST /api/resolve/vin: its route asks for vehicle:resolve, its handler also for vin:search. Only the two
+  // database calls are replaced; authentication, scopes and the handler are the real ones.
+  var writes = require(path.join(BASE, 'reference', 'writes.js'));
+  var roles = require(path.join(BASE, 'reference', 'auth', 'principal.js'));
+  var realResolve = api._v12.resolver.resolveByVIN, realAudit = writes.recordVinSearchAudit, lookups = 0;
+  api._v12.resolver.resolveByVIN = async function (vin) { lookups++; return { status: 'resolved', vin: { vin: vin }, vehicle: { id: 1 } }; };
+  writes.recordVinSearchAudit = async function () {};
+  function role(scopes) { identities({ 'tok-user': { actor_ref: 'usr_workshop', org_id: 3, scopes: scopes } }); }
+  function vin() { return request(wrappedReal, 'POST', '/api/resolve/vin', { Authorization: 'Bearer tok-user', 'Idempotency-Key': 'vin-1' }, { vin: 'VF1TESTVIN0000001' }); }
+  try {
+    role(roles.MANAGER_SCOPES);
+    var m1 = await vin(), m2 = await vin();
+    ok(m1.status === 200 && m1.body.vin.vin === 'VF1TESTVIN0000001' && lookups === 1 && m2.headers['idempotent-replayed'] === 'true', 'real api.js: a manager gets the VIN, and its replay');
+    role(roles.TECHNICIAN_SCOPES);
+    var t1 = await vin();
+    ok(t1.status === 403 && !/VF1TESTVIN/.test(t1.raw.toString()) && lookups === 1, 'real api.js: a manager who became technician does not get the stored VIN');
+    isFiches(t1, 'forbidden', false, 'manager to technician');
+    role(roles.MANAGER_SCOPES);
+    ok((await vin()).headers['idempotent-replayed'] === 'true' && lookups === 1, 'real api.js: rights are not part of the key: manager again, still a replay');
+  } finally { api._v12.resolver.resolveByVIN = realResolve; writes.recordVinSearchAudit = realAudit; }
+
   identities({ 'tok-new': 'usr_test' });
   var rot = await request(wrappedReal, 'POST', '/api/vehicles', { Authorization: 'Bearer tok-new', 'Idempotency-Key': 'real-1' }, 'not json');
   ok(rot.headers['idempotent-replayed'] === 'true', 'real api.js: the key belongs to the actor, so a retry after a new credential is a replay');
@@ -290,7 +311,7 @@ async function main() {
     var c = req.headers.authorization;
     if (pathname.indexOf('/public/') === 0) return { public: true };
     if (!c || revoked[c]) return { denied: { status: 401, headers: { 'Content-Type': 'application/json' }, body: '{"error":"unauthorized"}' } };
-    return { actor: c, allowed: true };
+    return { actor: c, scopes: ['*'] };
   }
   function layer(o) { return listen(v1.wrap(inner, Object.assign({ authorize: authorize }, o))); }
   var noAuth = null; try { v1.wrap(inner, {}); } catch (e) { noAuth = e; }
@@ -370,6 +391,11 @@ async function main() {
   var during = await request(srv, 'POST', '/api/vehicles', H(A, 'h'), { h: 1 });
   ok(during.status === 409 && during.headers['retry-after'] === '1', 'a retry while the first is still running -> 409 + Retry-After');
   isFiches(during, 'idempotency_key_in_progress', true, '409 in progress');
+  clock += 20000;
+  ok((await request(srv, 'POST', '/api/vehicles', H(A, 'h'), { h: 1 })).headers['retry-after'] === '20', 'running for 20 s -> Retry-After: 20');
+  clock += 35000;
+  ok((await request(srv, 'POST', '/api/vehicles', H(A, 'h'), { h: 1 })).headers['retry-after'] === '5', 'never later than the end of the key (TTL 60 s)');
+  clock -= 55000;
   mode = 'ok'; holds.shift()();
   var firstRes = await first;
   var after = await request(srv, 'POST', '/api/vehicles', H(A, 'h'), { h: 1 });
