@@ -67,7 +67,14 @@ var WRITE_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
 //   /api/ingest/observations already REQUIRES Idempotency-Key and implements
 //                it persistently in PostgreSQL (reference/ingestion.js).
 //   /session     sets or clears the owner cookie, which is never replayed.
-var IDEMPOTENCY_EXCLUDED = [/^\/api\/auth\//, /^\/api\/ingest\/observations$/, /^\/session(\/|$)/];
+//   lookups      read only: they create and change no record, so repeating one is safe. Not replayed.
+var IDEMPOTENCY_EXCLUDED = [/^\/api\/auth\//, /^\/api\/ingest\/observations$/, /^\/session(\/|$)/,
+  /^\/api\/resolve\/(plate|vin|manual)$/, /^\/api\/identify\/registration-document$/, /^\/api\/vehicles\/[^/]+\/identification\/refresh$/];
+
+// An answer that contains a VIN is not kept. For a write the key is, so the write still runs once. A VIN is a filled
+// field named vin (or *_vin), a vin fact, or any 17-character VIN shape. A false match only costs the replay.
+var VIN_IN_ANSWER = /"[a-z_]*vin"\s*:\s*["{[\d]|"fact_key"\s*:\s*"\s*vin\s*"|(^|[^a-z0-9])[a-hj-npr-z0-9]{17}([^a-z0-9]|$)/i;
+function mayBeKept(body) { return body !== null && !VIN_IN_ANSWER.test(body.toString('latin1')); }
 
 var DEFAULTS = {
   idempotencyTtlSeconds: 24 * 3600,
@@ -154,7 +161,7 @@ function createMemoryIdempotencyStore(opts) {
       map.set(k, { state: 'pending', fingerprint: fingerprint, scopes: scopes, response: null, since: now(), expires: now() + ttlMs });
       return null;
     },
-    // response null: the operation is done, but its answer was too large to keep
+    // response null: the operation is done, but its answer is not kept (too large, or it shows a VIN)
     complete: function (k, fingerprint, response, scopes) {
       drop(k);
       var v = { state: 'done', fingerprint: fingerprint, scopes: scopes, response: response, expires: now() + ttlMs };
@@ -293,7 +300,7 @@ function wrap(inner, opts) {
   opts = opts || {};
   // authorize(req, pathname) -> { public: true } | { denied: {status, headers, body} } | { actor, scopes }
   // `actor` is part of the key. `scopes` are kept with the entry, not in the key: a replay needs all of them again,
-  // because handlers check more than the scope of their route (POST /api/resolve/vin also asks for vin:search).
+  // because a handler may check, or show, more than the scope of its route covers.
   var authorize = opts.authorize;
   if (typeof authorize !== 'function') throw new Error('api-v1: wrap() needs opts.authorize');
   var requireKey = opts.requireIdempotencyKey !== undefined ? !!opts.requireIdempotencyKey : envFlag('IDAUTO_REQUIRE_IDEMPOTENCY_KEY');
@@ -367,7 +374,7 @@ function wrap(inner, opts) {
     captureResponse(res, maxStored, function (captured) {
       Promise.resolve().then(function () {
         if (!storable(captured.status)) return keys.release(storeKey);
-        return keys.complete(storeKey, fingerprint, captured.body === null ? null : captured, who.scopes);
+        return keys.complete(storeKey, fingerprint, mayBeKept(captured.body) ? captured : null, who.scopes);
       }).catch(function () {});
     });
     return inner(replayableRequest(req, body), res);

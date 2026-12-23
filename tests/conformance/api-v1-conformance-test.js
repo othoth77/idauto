@@ -250,26 +250,54 @@ async function main() {
   var o3 = await request(wrappedReal, 'POST', '/api/vehicles', org, 'not json');
   ok(o3.status === 403 && !o3.headers['idempotent-replayed'], 'real api.js: scope withdrawn -> 403, never the stored answer');
   isFiches(o3, 'forbidden', false, 'scope withdrawn');
-  // POST /api/resolve/vin: its route asks for vehicle:resolve, its handler also for vin:search. Only the two
-  // database calls are replaced; authentication, scopes and the handler are the real ones.
-  var writes = require(path.join(BASE, 'reference', 'writes.js'));
-  var roles = require(path.join(BASE, 'reference', 'auth', 'principal.js'));
-  var realResolve = api._v12.resolver.resolveByVIN, realAudit = writes.recordVinSearchAudit, lookups = 0;
-  api._v12.resolver.resolveByVIN = async function (vin) { lookups++; return { status: 'resolved', vin: { vin: vin }, vehicle: { id: 1 } }; };
-  writes.recordVinSearchAudit = async function () {};
+  // The resolver and the database are replaced; authentication, scopes, handlers and the audit code are the real ones.
+  var db = require(path.join(BASE, 'reference', 'db.js')), roles = require(path.join(BASE, 'reference', 'auth', 'principal.js'));
+  var resolver = api._v12.resolver, real = Object.assign({}, resolver), realQuery = db.query;
+  var VIN = 'VF1TESTVN00000001', ran = {}, audits = 0, auditFails = false;
+  function count(name, answer) { resolver[name] = async function (a, b) { ran[name] = (ran[name] || 0) + 1; return answer(a, b); }; }
+  count('resolveByVIN', function (v) { return { status: 'resolved', vin: { vin: v }, vehicle: { id: 'IV1', vin: v } }; });
+  ['resolveByPlate', 'resolveByManualSelection', 'refresh'].forEach(function (n) { count(n, function (a, o) { return { status: 'resolved', vehicle: { id: 'IV1', vin: o.includeVin ? VIN : undefined } }; }); });
+  count('confirm', function (i) { return { id: 'IV1', vin_present: !!i.vin, vin: i.includeVin ? i.vin || null : undefined }; });
+  db.query = async function (sql) {
+    if (!/^INSERT INTO idauto_audit_log/.test(sql)) throw new Error('unexpected query in this test');
+    if (auditFails) throw new Error('audit store down');
+    audits++; return { rows: [] };
+  };
   function role(scopes) { identities({ 'tok-user': { actor_ref: 'usr_workshop', org_id: 3, scopes: scopes } }); }
-  function vin() { return request(wrappedReal, 'POST', '/api/resolve/vin', { Authorization: 'Bearer tok-user', 'Idempotency-Key': 'vin-1' }, { vin: 'VF1TESTVIN0000001' }); }
+  function user(p, key, body) { return request(wrappedReal, 'POST', p, { Authorization: 'Bearer tok-user', 'Idempotency-Key': key }, body); }
+  function replayed(r) { return r.headers['idempotent-replayed'] === 'true'; }
   try {
     role(roles.MANAGER_SCOPES);
-    var m1 = await vin(), m2 = await vin();
-    ok(m1.status === 200 && m1.body.vin.vin === 'VF1TESTVIN0000001' && lookups === 1 && m2.headers['idempotent-replayed'] === 'true', 'real api.js: a manager gets the VIN, and its replay');
+    var v1a = await user('/api/resolve/vin', 'vin-1', { vin: VIN }), v1b = await user('/api/resolve/vin', 'vin-1', { vin: VIN });
+    ok(v1a.status === 200 && v1b.status === 200 && !replayed(v1b) && audits === 2, 'two keyed VIN lookups with one key: two answers, two audit rows');
+    auditFails = true;
+    var v1c = await user('/api/resolve/vin', 'vin-1', { vin: VIN });
+    ok(v1c.status === 500 && v1c.raw.toString().indexOf(VIN) === -1, 'the audit row cannot be written: no VIN answer, also with a known key');
+    auditFails = false;
+    var lookups = [['/api/resolve/plate', 'resolveByPlate', { plate: '1' }], ['/api/resolve/manual', 'resolveByManualSelection', { manufacturer: 'M', model: 'N' }],
+      ['/api/vehicles/IV1/identification/refresh', 'refresh', {}], ['/api/identify/registration-document', null, {}]];
+    for (var li = 0; li < lookups.length; li++) {
+      await user(lookups[li][0], 'look', lookups[li][2]);
+      var again = await user(lookups[li][0], 'look', lookups[li][2]);
+      ok(!replayed(again) && (!lookups[li][1] || (again.status === 200 && ran[lookups[li][1]] === 2)), lookups[li][0] + ' only reads and may show a VIN: run each time, never replayed');
+    }
+
+    var c1 = await user('/api/resolve/confirm', 'conf-vin', { vin: VIN }), c2 = await user('/api/resolve/confirm', 'conf-vin', { vin: VIN });
+    ok(c1.status === 200 && c1.body.vehicle.vin === VIN && ran.confirm === 1, 'a write that answers a VIN runs once');
+    ok(c2.status === 409 && c2.raw.toString().indexOf(VIN) === -1, 'its answer is not kept: the retry gets 409 without the VIN');
+    isFiches(c2, 'idempotency_result_unavailable', false, 'VIN answer not kept');
+
+    // a write without a VIN is replayed, but only to a caller who still has every scope of the first request
+    var edit = { vehicle_ref: 'IV1', candidate: {} };
+    var m1 = await user('/api/resolve/confirm', 'conf', edit), m2 = await user('/api/resolve/confirm', 'conf', edit);
+    ok(m1.status === 200 && replayed(m2) && m2.raw.equals(m1.raw) && ran.confirm === 2, 'the same write without a VIN is replayed');
     role(roles.TECHNICIAN_SCOPES);
-    var t1 = await vin();
-    ok(t1.status === 403 && !/VF1TESTVIN/.test(t1.raw.toString()) && lookups === 1, 'real api.js: a manager who became technician does not get the stored VIN');
+    var t1 = await user('/api/resolve/confirm', 'conf', edit);
+    ok(t1.status === 403 && !replayed(t1) && ran.confirm === 2, 'a manager who became technician does not get the stored answer');
     isFiches(t1, 'forbidden', false, 'manager to technician');
     role(roles.MANAGER_SCOPES);
-    ok((await vin()).headers['idempotent-replayed'] === 'true' && lookups === 1, 'real api.js: rights are not part of the key: manager again, still a replay');
-  } finally { api._v12.resolver.resolveByVIN = realResolve; writes.recordVinSearchAudit = realAudit; }
+    ok(replayed(await user('/api/resolve/confirm', 'conf', edit)) && ran.confirm === 2, 'rights are not part of the key: manager again, still a replay');
+  } finally { Object.assign(resolver, real); db.query = realQuery; }
 
   identities({ 'tok-new': 'usr_test' });
   var rot = await request(wrappedReal, 'POST', '/api/vehicles', { Authorization: 'Bearer tok-new', 'Idempotency-Key': 'real-1' }, 'not json');

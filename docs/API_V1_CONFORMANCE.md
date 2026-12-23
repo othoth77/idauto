@@ -30,14 +30,21 @@ compared byte for byte; the idempotency rules below.
   `/api/ingest/observations`, which already requires the header and stores
   keys persistently in PostgreSQL (`reference/ingestion.js`), or to `/session/*`
   (sets or clears the owner cookie, which is never replayed).
+- **Lookups are not replayed**: `/api/resolve/plate`, `/vin` and `/manual`,
+  `/api/identify/registration-document` and
+  `/api/vehicles/:ref/identification/refresh`. They create and change no record,
+  so repeating them is safe.
+- **An answer that contains a VIN is not kept.** For a write
+  (`/api/resolve/confirm`, workshop visits) the key is: the write runs once, and
+  the retry gets `409 idempotency_result_unavailable`, `retryable:false`.
 - Key: 1–255 visible ASCII characters, otherwise `400 invalid_idempotency_key`.
 - **Authentication first.** On a route of `api.js`'s authenticated table every
   keyed request, a replay included, passes `api.js`'s own authentication before
   the body is read; its `401`/`403` answer is passed on. A replay also needs
   every scope the caller had when the first request ran, otherwise `403
-  forbidden`: handlers check more than their route's scope (`/api/resolve/vin`
-  also asks for `vin:search`). The scopes are kept with the entry, not in the key. Such a request is authenticated
-  again when `api.js` runs it, so it logs two `auth` decisions.
+  forbidden`: a handler may check, or show, more than its route's scope covers.
+  The scopes are kept with the entry, not in the key. Such a request is
+  authenticated again when `api.js` runs it, so it logs two `auth` decisions.
 - Scope: the caller + method + path. The caller is the authenticated actor and
   organisation, so a retry after a new sign-in is still a replay. On routes
   without authentication it is a hash of the `Authorization` and `Cookie`
