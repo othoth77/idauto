@@ -103,7 +103,8 @@ without its model, a year only with direct evidence, a plate only in the Tunisia
 `source: vision`. The model is told never to infer anything from the registration number. The photograph is not
 stored by that route; an audit line records who sent it. Retention on the provider's side follows the operator's
 agreement with the provider. A vehicle photograph can show people and places: enabling the analysis is the
-operator's decision and belongs in the privacy notice first.
+operator's decision and belongs in the privacy notice first. The public homepage stays off unless
+`IDAUTO_PUBLIC_VISION=1` is set as well (docs/VEHICLE_RECOGNITION.md §4).
 
 ## 6. Data
 

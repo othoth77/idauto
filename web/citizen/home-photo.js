@@ -232,7 +232,7 @@
   async function analyse(c) {
     q("[data-hp-busy]").textContent = t("Analyse en cours…");
     var r;
-    try { r = await A.analyse(c, { visionEnabled: vision.enabled, visionUrl: "/public/vehicle-analysis", post: function (url, blob) { return req("POST", url, blob, { "Content-Type": "image/jpeg" }); } }); }
+    try { r = await A.analyse(c, { visionEnabled: c.outside, visionUrl: "/public/vehicle-analysis", post: function (url, blob) { return req("POST", url, blob, { "Content-Type": "image/jpeg" }); } }); }
     catch (e) { r = { analysis: { plate: null, fields: {} }, plateSeen: false, visionError: "unreachable", failed: true }; }
     if (c !== current) return;
     c.result = r;
@@ -245,7 +245,7 @@
     var my = ++seq;
     stopCamera();
     var fix = taken ? A.askPosition() : null;            // a FRESH position for THIS photograph, taken now
-    current = { original: file, save: { state: mode === "analysis" ? "none" : "saving" } };
+    current = { outside: vision.enabled, original: file, save: { state: mode === "analysis" ? "none" : "saving" } };
     var c = current;
     showResult(); savedLine();
     q("[data-hp-busy]").textContent = t("Lecture de la photo…");
@@ -343,15 +343,16 @@
   });
 
   // what this visitor may do: a signed-in workshop stores and saves; an anonymous visitor only if the owner enabled it
-  getJson("/public/vehicle-analysis").then(function (o) { vision = { enabled: !!o.enabled }; }).catch(function () {});
+  var outside = getJson("/public/vehicle-analysis").then(function (o) { return !!o.enabled; }).catch(function () { return false; });
   getJson("/public/geo/tn").then(function (g) { geoData = g; g.governorates.forEach(function (x) { gov.appendChild(el("option", { value: x.name, "data-i18n-skip": "" }, x.name)); }); }).catch(function () {});
   fetch("/api/workspace/vehicle-recognition", { credentials: "same-origin", headers: { "X-IDauto-Session": "1" } }).then(function (r) {
     if (r.ok) { mode = "workshop"; return null; }
     return getJson("/public/scans").then(function (o) { if (o.store) mode = "public"; });
-  }).catch(function () {}).then(function () {
-    q("[data-hp-privacy]").textContent = mode === "analysis"
-      ? t("Photographiez le véhicule en entier, de face ou de dos. La photo est analysée sur votre appareil ; elle n'est pas enregistrée.")
-      : t("Photographiez le véhicule en entier, de face ou de dos. La photo est enregistrée par IDauto dès la prise de vue, avec sa date et son lieu.");
+  }).catch(function () {}).then(function () { return outside; }).then(function (on) {
+    // the text first: no photograph leaves before the page has said so
+    q("[data-hp-privacy]").textContent = t(A.privacyText(mode !== "analysis", on));
+    q("[data-hp-notice]").hidden = !on;
+    vision = { enabled: on };
   });
   function getJson(url) { return fetch(url, { credentials: "omit" }).then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); }); }
 

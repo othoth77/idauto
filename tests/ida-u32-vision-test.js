@@ -132,7 +132,36 @@ var JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
   ok(st.evidence === 'badge_or_lettering', 'the evidence is stored');
   ok(/source: "manual", status: "manual"/.test(home) && /conf\.analysis = an/.test(home), 'on confirmation the page records what was corrected by hand');
 
-  section('8. FRENCH AND TUNISIAN ARABIC');
+  section('8. THE HOMEPAGE HAS ITS OWN SWITCH, AND ITS TEXT FOLLOWS IT');
+  var routes = require('../reference/public/photo-analysis-routes.js'), spent = 0, called = 0, realAnalyse = vision.analyse, saved = {};
+  ['IDAUTO_PUBLIC_VISION', 'IDAUTO_VISION_PROVIDER', 'IDAUTO_VISION_API_KEY', 'ANTHROPIC_API_KEY'].forEach(function (k) { saved[k] = process.env[k]; delete process.env[k]; });
+  vision.analyse = async function () { called++; return { enabled: true, vehicle_visible: true, view: 'front', fields: vision.normalise({}).fields }; };
+  var pub = routes.createPublicPhotoAnalysis({ db: {}, clientIpHash: function () { return 'h'; }, retryAfterSeconds: function () { return 1; }, rateLimit: { enforcePublicResolution: async function () { spent++; return { allowed: true }; } } });
+  async function visit(method) {
+    var req = require('stream').Readable.from(method === 'POST' ? [JPEG] : []), res = { writeHead: function (s) { res.status = s; }, end: function (b) { res.body = JSON.parse(b); } };
+    req.method = method; req.headers = { 'content-type': 'image/jpeg', 'content-length': String(JPEG.length) };
+    await pub.handle(req, res, '/public/vehicle-analysis'); return res;
+  }
+  // [public switch, provider, key] → open?
+  var SETTINGS = [[undefined, undefined, undefined, false], [undefined, 'anthropic', 'k', false], ['0', 'anthropic', 'k', false], ['true', 'anthropic', 'k', false], ['1', undefined, undefined, false], ['1', 'anthropic', undefined, false], ['1', 'anthropic', 'k', true]];
+  for (var z = 0; z < SETTINGS.length; z++) {
+    var S = SETTINGS[z]; called = 0; spent = 0;
+    [['IDAUTO_PUBLIC_VISION', S[0]], ['IDAUTO_VISION_PROVIDER', S[1]], ['IDAUTO_VISION_API_KEY', S[2]]].forEach(function (e) { if (e[1] === undefined) delete process.env[e[0]]; else process.env[e[0]] = e[1]; });
+    var says = await visit('GET'), does = await visit('POST');
+    ok(says.body.enabled === S[3] && does.body.vehicle_analysis.enabled === S[3] && called === (S[3] ? 1 : 0) && spent === called, 'public ' + S[0] + ', provider ' + S[1] + ', key ' + !!S[2] + ' → ' + (S[3] ? 'sent' : 'nothing sent'));
+  }
+  Object.keys(saved).forEach(function (k) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; });
+  vision.analyse = realAnalyse;
+  var texts = [A.privacyText(false, false), A.privacyText(false, true), A.privacyText(true, false), A.privacyText(true, true)];
+  ok(/analysée sur votre appareil ; elle n'est pas enregistrée/.test(texts[0]) && !/extérieur/.test(texts[0] + texts[2]), 'off: the page says « on your device » and names no outside service');
+  ok([texts[1], texts[3]].every(function (x) { return /envoyée à un service d'analyse d'images extérieur/.test(x) && !/sur votre appareil/.test(x); }), 'on: the page says that the photo is sent outside, never « on your device »');
+  ok(/enregistrée par IDauto/.test(texts[2]) && /enregistrée par IDauto/.test(texts[3]) && /IDauto ne l'enregistre pas/.test(texts[1]), 'and whether IDauto keeps it');
+  ok(/privacyText\(mode !== "analysis", on\)[\s\S]{0,120}data-hp-notice[\s\S]{0,80}vision = \{ enabled: on \}/.test(home) && /visionEnabled: c\.outside/.test(home) && /current = \{ outside: vision\.enabled,/.test(home), 'nothing is sent before the text and the notice are shown; a photo keeps the setting it was taken under');
+  ok(/<details[^>]*data-hp-notice hidden>/.test(read('web/citizen/index.html')), 'the notice is hidden while the service is off');
+  var pj = JSON.parse(read('ops/ui/i18n/strings-09-public-photo.json'));
+  ok(texts.every(function (x) { return read('reference/i18n-catalog-ar.js').indexOf(JSON.stringify(x) + ':') !== -1; }) && [texts[1], texts[3]].every(function (x) { return !!pj[x]; }), 'the four texts exist in Tunisian Arabic');
+
+  section('9. FRENCH AND TUNISIAN ARABIC');
   var cat = require('../reference/i18n-catalog-ar.js'), C = (cat.strings || (cat.catalog && cat.catalog.strings) || cat);
   var lookup = function (k) { return C[k] || (cat.strings && cat.strings[k]) || (typeof cat.t === 'function' ? cat.t(k) : null); };
   var json = JSON.parse(read('ops/ui/i18n/strings-06-update32.json'));
