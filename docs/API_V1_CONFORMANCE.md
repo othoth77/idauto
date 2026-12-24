@@ -65,6 +65,15 @@ compared byte for byte; the idempotency rules below.
 - **Not required by default** — existing clients keep working.
   `IDAUTO_REQUIRE_IDEMPOTENCY_KEY=1` makes a write without the header answer
   `428 idempotency_key_required` (excluded paths and reads are unaffected).
+- **Counting before requiring.** Every write that reaches a known route without a
+  key, on a path the switch covers, writes one JSON line to the service log when
+  it ends: `event: write_without_idempotency_key`, `caller`, `method`, `route`,
+  `status`. A person is only a role (`user:manager`), a service credential only a
+  short hash of its name (`credential:…`), the rest `owner_session` or
+  `anonymous`. The route is the pattern, never the path that was asked, and
+  nothing of the request is logged. Requests refused before a caller is
+  recognised are not counted. Turn the switch on when a caller list of 14 days is
+  empty.
 - **Store: in memory, per process.** TTL `IDAUTO_IDEMPOTENCY_TTL_SECONDS`
   (default 86400), at most `IDAUTO_IDEMPOTENCY_MAX_ENTRIES` entries (default
   10000), oldest finished entry evicted first, and at most

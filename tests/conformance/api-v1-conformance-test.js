@@ -524,6 +524,41 @@ async function main() {
   q = await request(envOff, 'PUT', '/api/vehicles/1', A, {});
   ok(q.status === 201 && calls === 1, 'default (unset): a write without a key passes, as before');
   envOff.close();
+
+  /* =================================================================== */
+  say('6. R4 — WRITES WITHOUT A KEY ARE COUNTED, WITHOUT PERSONAL DATA');
+  mode = 'ok'; calls = 0;
+  var lines = [];
+  var who = { admin: { actor_ref: 'user:77', kind: 'admin', role: 'admin', user: { id: 77, name: 'Person Example', email: 'person@example.test' } },
+    service: { actor_ref: 'svc-example', kind: 'organisation', org_id: 5 } };
+  var counted = await listen(v1.wrap(function (req, res) {
+    req.principal = who[req.headers['x-test-who']];
+    if (req.principal) req.mythosIdentity = req.principal.actor_ref;
+    inner(req, res);
+  }, { authorize: authorize, describeWrite: v1._apiWriteDescriber(api), log: function (l) { lines.push(l); } }));
+  async function countedCall(method, p, headers) {
+    var before = lines.length;
+    await request(counted, method, p, headers, method === 'GET' ? undefined : { secret: 'BODY-VALUE' });
+    for (var i = 0; i < 20 && lines.length === before; i++) await new Promise(function (r) { setTimeout(r, 5); });
+    return lines.slice(before).map(function (l) { return JSON.parse(l); });
+  }
+  var c1 = await countedCall('POST', '/api/vehicles/PLATE-123/facts?q=QUERY-VALUE', { 'X-Test-Who': 'admin' });
+  ok(c1.length === 1 && c1[0].event === 'write_without_idempotency_key' && c1[0].caller === 'user:admin' && c1[0].method === 'POST' &&
+    c1[0].route === '/api/vehicles/{id}/facts' && c1[0].status === 201, 'a signed-in person: role, method, route pattern and status');
+  var c2 = await countedCall('POST', '/api/vehicles', { 'X-Test-Who': 'service', Authorization: 'Bearer TOKEN-VALUE' });
+  ok(c2.length === 1 && /^credential:[0-9a-f]{12}$/.test(c2[0].caller), 'a service credential: a short hash');
+  var c3 = await countedCall('POST', '/public/vehicles/PLATE-123/carte-grise', {});
+  ok(c3.length === 1 && c3[0].caller === 'anonymous' && c3[0].route === '/public/vehicles/{id}/carte-grise', 'a public write: anonymous');
+  ok((await countedCall('GET', '/api/vehicles/PLATE-123', { 'X-Test-Who': 'admin' })).length === 0, 'a read is not counted');
+  ok((await countedCall('POST', '/api/vehicles', H(A, 'counted-key'))).length === 0, 'a write with a key is not counted');
+  ok((await countedCall('POST', '/api/vehicles', {})).length === 0, 'a request without a recognised caller is not counted');
+  ok((await countedCall('POST', '/api/no-such-route/PLATE-123', { 'X-Test-Who': 'admin' })).length === 0, 'an unknown route is not counted');
+  ok((await countedCall('POST', '/api/resolve/vin', { 'X-Test-Who': 'admin' })).length === 0, 'an excluded path is not counted');
+  ok(!/PLATE-123|QUERY-VALUE|BODY-VALUE|TOKEN-VALUE|Person|person@|svc-example|user:77/.test(lines.join('\n')), 'no path value, query, body, token, name or id in the log');
+  counted.close();
+  var broken = await listen(v1.wrap(inner, { authorize: authorize, describeWrite: function () { throw new Error('boom'); } }));
+  ok((await request(broken, 'POST', '/api/vehicles', A, {})).status === 201, 'a failing counter does not disturb the write');
+  broken.close();
 }
 
 main().then(function () {
