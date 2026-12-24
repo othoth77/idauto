@@ -303,6 +303,10 @@ function wrap(inner, opts) {
   // because a handler may check, or show, more than the scope of its route covers.
   var authorize = opts.authorize;
   if (typeof authorize !== 'function') throw new Error('api-v1: wrap() needs opts.authorize');
+  // describeWrite(req, pathname) -> { caller, route } | null. Asked when a write without a key has ended; one log line
+  // each, so the callers that send no key are known before the key is required.
+  var describeWrite = opts.describeWrite;
+  var log = opts.log || function (line) { console.log(line); };
   var requireKey = opts.requireIdempotencyKey !== undefined ? !!opts.requireIdempotencyKey : envFlag('IDAUTO_REQUIRE_IDEMPOTENCY_KEY');
   var limits = {
     ttlSeconds: opts.idempotencyTtlSeconds || envInt('IDAUTO_IDEMPOTENCY_TTL_SECONDS', DEFAULTS.idempotencyTtlSeconds),
@@ -380,6 +384,17 @@ function wrap(inner, opts) {
     return inner(replayableRequest(req, body), res);
   }
 
+  function reportMissingKey(req, res, pathname) {
+    res.on('close', function () {
+      try {
+        var who = describeWrite(req, pathname);
+        if (!who) return;
+        log(JSON.stringify({ at: new Date().toISOString(), event: 'write_without_idempotency_key',
+          caller: who.caller, method: req.method, route: who.route, status: res.headersSent ? res.statusCode : null }));
+      } catch (_) { /* counting must never disturb a request */ }
+    });
+  }
+
   return function apiV1Listener(req, res) {
     var pathname = url.parse(req.url).pathname || '/';
     Promise.resolve().then(function () {
@@ -390,6 +405,7 @@ function wrap(inner, opts) {
       if (write && requireKey) {
         return sendError(res, 428, requestId(req), 'idempotency_key_required', 'this server requires an Idempotency-Key header on writes', false, { details: [{ field: 'Idempotency-Key', issue: 'missing' }] });
       }
+      if (write && describeWrite) reportMissingKey(req, res, pathname);
       return inner(req, res);   // unchanged path: the original request, untouched
     }).catch(function () {
       if (res.headersSent) { req.socket.destroy(); return; }
@@ -417,13 +433,47 @@ function apiAuthorizer(api) {
   };
 }
 
+// Who wrote where, without personal data: a person is only a role, a service credential only a short hash of its
+// name, and the route is api.js's own pattern, never the path that was asked (it can hold a plate or a VIN).
+// null: not a known write route, or refused before anyone was recognised.
+var PUBLIC_WRITES = [
+  { method: 'POST', pattern: /^\/public\/vin$/, route: '/public/vin' },
+  { method: 'POST', pattern: /^\/public\/carte-grise\/intake$/, route: '/public/carte-grise/intake' },
+  { method: 'POST', pattern: /^\/public\/vehicles\/[^/]+\/carte-grise$/, route: '/public/vehicles/{id}/carte-grise' },
+  { method: 'POST', pattern: /^\/public\/vehicle-analysis$/, route: '/public/vehicle-analysis' },
+  { method: 'POST', pattern: /^\/public\/scans$/, route: '/public/scans' },
+  { method: 'PUT', pattern: /^\/public\/scans\/[A-Za-z0-9_-]{32}$/, route: '/public/scans/{token}' },
+  { method: 'POST', pattern: /^\/public\/scans\/[A-Za-z0-9_-]{32}\/attach$/, route: '/public/scans/{token}/attach' },
+  { method: 'POST', pattern: /^\/public\/scans\/[A-Za-z0-9_-]{32}\/vehicle$/, route: '/public/scans/{token}/vehicle' }
+];
+// The pattern as text: every path segment that holds a group or a class is a value, so it becomes {id}.
+function routeLabel(pattern) {
+  return pattern.source.replace(/^\^|\$$/g, '').replace(/\[\^\/\]/g, '[^]').split('\\/').map(function (part) {
+    return /[[(\\]/.test(part) ? '{id}' : part;
+  }).join('/');
+}
+function apiWriteDescriber(api) {
+  return function (req, pathname) {
+    if (pathname.indexOf('/public/') === 0) {
+      var open = PUBLIC_WRITES.filter(function (r) { return r.method === req.method && r.pattern.test(pathname); })[0];
+      return open ? { caller: 'anonymous', route: open.route } : null;
+    }
+    var p = req.principal;
+    var route = api._allRoutes.filter(function (r) { return r.method === req.method && r.pattern.test(pathname); })[0];
+    if (!p || !route) return null;
+    var caller = p.user ? 'user:' + p.role
+      : req.headers.authorization ? 'credential:' + sha256(String(req.mythosIdentity)).slice(0, 12) : 'owner_session';
+    return { caller: caller, route: routeLabel(route.pattern) };
+  };
+}
+
 // The api.js server, wrapped.
 function createServer(opts) {
   var api = require('./api.js');
   var base = api.createServer();
   var inner = base.listeners('request')[0];
   base.removeAllListeners('request');
-  base.on('request', wrap(inner, Object.assign({ authorize: apiAuthorizer(api) }, opts)));
+  base.on('request', wrap(inner, Object.assign({ authorize: apiAuthorizer(api), describeWrite: apiWriteDescriber(api) }, opts)));
   return base;
 }
 
@@ -443,5 +493,7 @@ module.exports = {
   createServer: createServer,
   createMemoryIdempotencyStore: createMemoryIdempotencyStore,
   fichesError: fichesError,
+  _apiWriteDescriber: apiWriteDescriber,
+  _routeLabel: routeLabel,
   _storable: storable
 };
