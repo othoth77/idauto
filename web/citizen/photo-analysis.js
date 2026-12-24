@@ -125,5 +125,15 @@
     return out;
   }
 
-  return { prepare: prepare, analyse: analyse, assess: assess, mergeColour: mergeColour, askPosition: askPosition, MAX_EDGE: MAX_EDGE };
+  // What the homepage tells a person before a photograph: stored = IDauto keeps it, outside = it goes to the outside image service.
+  function privacyText(stored, outside) {
+    if (stored) return outside
+      ? "Photographiez le véhicule en entier, de face ou de dos. La photo est enregistrée par IDauto dès la prise de vue, avec sa date et son lieu, et envoyée à un service d'analyse d'images extérieur à IDauto."
+      : "Photographiez le véhicule en entier, de face ou de dos. La photo est enregistrée par IDauto dès la prise de vue, avec sa date et son lieu.";
+    return outside
+      ? "Photographiez le véhicule en entier, de face ou de dos. La photo est envoyée à un service d'analyse d'images extérieur à IDauto ; IDauto ne l'enregistre pas."
+      : "Photographiez le véhicule en entier, de face ou de dos. La photo est analysée sur votre appareil ; elle n'est pas enregistrée.";
+  }
+
+  return { privacyText: privacyText, prepare: prepare, analyse: analyse, assess: assess, mergeColour: mergeColour, askPosition: askPosition, MAX_EDGE: MAX_EDGE };
 });

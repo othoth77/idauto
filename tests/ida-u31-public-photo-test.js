@@ -18,7 +18,7 @@ function read(p) { return fs.readFileSync(path.join(BASE, p), 'utf8'); }
 process.env.IDAUTO_AUTH_SECRET = process.env.IDAUTO_AUTH_SECRET || crypto.randomBytes(32).toString('base64');
 process.env.IDAUTO_ADMIN_IDENTITIES = '{}';
 process.env.IDAUTO_PUBLIC_ANALYSIS_PER_10MIN = '4';
-delete process.env.IDAUTO_VISION_PROVIDER; delete process.env.IDAUTO_VISION_API_KEY; delete process.env.ANTHROPIC_API_KEY;
+delete process.env.IDAUTO_PUBLIC_VISION; delete process.env.IDAUTO_VISION_PROVIDER; delete process.env.IDAUTO_VISION_API_KEY; delete process.env.ANTHROPIC_API_KEY;
 var db = require(path.join(BASE, 'reference', 'db.js'));
 var vision = require(path.join(BASE, 'reference', 'recognition', 'vehicle-vision.js'));
 var server, port, ip = '10.31.' + crypto.randomInt(1, 250) + '.' + crypto.randomInt(1, 250);
@@ -57,6 +57,9 @@ var JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBy
 
   say('\n2. ANALYSIS ON (provider replaced by a stub)');
   process.env.IDAUTO_VISION_PROVIDER = 'anthropic'; process.env.IDAUTO_VISION_API_KEY = 'stub-key-' + crypto.randomBytes(6).toString('hex');
+  var workshopOnly = await request('GET', '/public/vehicle-analysis'), notSent = await request('POST', '/public/vehicle-analysis', JPEG, { 'Content-Type': 'image/jpeg' });
+  ok(workshopOnly.body.enabled === false && notSent.status === 200 && notSent.body.vehicle_analysis.enabled === false && calls === 0, 'configured for the workshop only: the public route stays off and never calls the provider');
+  process.env.IDAUTO_PUBLIC_VISION = '1';
   var seen = null;
   vision.analyse = async function (bytes) { calls++; seen = bytes; return { enabled: true, provider: 'anthropic', model: 'secret-model-id', vehicle_visible: true, view: 'rear',
     plate: { serie: '173', numero: '8116', format: 'TUN_STD', text: '173 تونس 8116', confidence: 96, source: 'vision' },

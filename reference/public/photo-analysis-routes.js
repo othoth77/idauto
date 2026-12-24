@@ -7,7 +7,7 @@
 // (recognition/vehicle-vision.js, photos/tn-geo.js); it adds no service, no
 // table and no storage. What it can do, and nothing else:
 //
-//   GET  /public/vehicle-analysis          is the vehicle analysis configured?  → { enabled }
+//   GET  /public/vehicle-analysis          is the vehicle analysis open to visitors (IDAUTO_PUBLIC_VISION=1)?  → { enabled }
 //   POST /public/vehicle-analysis          one JPEG → make, model, version, colour, body type, view,
 //                                          a reading of the plate — as the vision model sees them
 //   GET  /public/geo/tn                    governorates and delegations (manual location)
@@ -34,6 +34,8 @@ var geo = require('../photos/tn-geo.js');
 var scans = require('../photos/scan-service.js');
 var registration = require('../workspace/registration-service.js');
 var STORE_LIMIT = { limit: 20, window_seconds: 3600 }, WRITE_LIMIT = { limit: 5, window_seconds: 3600 };
+// The outside image service has its own switch for anonymous visitors: configuring it for the workshop does not open the homepage.
+function analysisEnabled() { return process.env.IDAUTO_PUBLIC_VISION === '1' && vision.config().enabled; }
 function storeEnabled() { return process.env.IDAUTO_PUBLIC_SCAN_STORE === '1'; }
 
 var ANALYSIS_LIMIT = { limit: parseInt(process.env.IDAUTO_PUBLIC_ANALYSIS_PER_10MIN || '10', 10), window_seconds: 600 };   // each one is a paid provider call when enabled
@@ -118,13 +120,13 @@ function createPublicPhotoAnalysis(ctx) {
   async function handle(req, res, pathname) {
     if (pathname === '/public/scans' || pathname.indexOf('/public/scans/') === 0) return handleScans(req, res, pathname);
     if (pathname === '/public/vehicle-analysis') {
-      if (req.method === 'GET') { json(res, 200, { enabled: vision.config().enabled }); return true; }
+      if (req.method === 'GET') { json(res, 200, { enabled: analysisEnabled() }); return true; }
       if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }, { 'Allow': 'GET, POST' }); return true; }
       if (!/^image\/jpeg\b/i.test(String(req.headers['content-type'] || ''))) { json(res, 415, { error: 'UNSUPPORTED_MEDIA_TYPE', message_fr: 'Une image JPEG est attendue.' }); return true; }
       var declared = Number(req.headers['content-length'] || 0);
       if (declared > vision.MAX_IMAGE_BYTES) { req.resume(); json(res, 413, { error: 'PAYLOAD_TOO_LARGE', message_fr: 'Image trop volumineuse.' }); return true; }
       // Analysis OFF: nothing is sent anywhere, so nothing is counted — the page is simply told.
-      if (!vision.config().enabled) { req.resume(); json(res, 200, { vehicle_analysis: publicView({ enabled: false, fields: vision.normalise({}).fields }) }); return true; }
+      if (!analysisEnabled()) { req.resume(); json(res, 200, { vehicle_analysis: publicView({ enabled: false, fields: vision.normalise({}).fields }) }); return true; }
       if (!(await budget(req, res, 'public_vision', ANALYSIS_LIMIT))) { req.resume(); return true; }
       var bytes = await readCapped(req, vision.MAX_IMAGE_BYTES);
       if (!bytes) { json(res, 413, { error: 'PAYLOAD_TOO_LARGE', message_fr: 'Image trop volumineuse.' }); return true; }

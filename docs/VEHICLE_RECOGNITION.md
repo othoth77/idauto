@@ -81,6 +81,13 @@ IDAUTO_VISION_API_KEY=<key>          # or ANTHROPIC_API_KEY
 IDAUTO_VISION_MODEL=claude-opus-5-5  # optional; this is the default
 ```
 
+These lines open the analysis for signed-in workshop accounts only. The public homepage has its own switch, off by
+default: `IDAUTO_PUBLIC_VISION=1`. Without it `GET /public/vehicle-analysis` answers `{ enabled: false }`, the public
+route never calls the provider, and the homepage keeps saying that the photo is analysed on the device. With it, the
+homepage says that the photo goes to an outside service and shows the notice of [PRIVACY.md](PRIVACY.md) before
+anything is sent; a page opened before the change sends nothing until it is reloaded. Signed-in accounts that use the
+homepage follow the homepage switch; the workshop pages follow the workshop setting.
+
 - The browser calls our own route `POST /api/workspace/vehicle-recognition` (signed-in account with `vehicle:write`,
   12 analyses a minute per account, JPEG of at most 1.5 MB). The page's `connect-src` stays `'self'`.
 - The server sends that one JPEG to the provider with a fixed instruction and a JSON schema. The photo is held in
