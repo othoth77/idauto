@@ -437,17 +437,25 @@ function apiAuthorizer(api) {
 // name, and the route is api.js's own pattern, never the path that was asked (it can hold a plate or a VIN).
 // null: not a known write route, or refused before anyone was recognised.
 var PUBLIC_WRITES = [
-  { pattern: /^\/public\/vin$/, route: '/public/vin' },
-  { pattern: /^\/public\/carte-grise\/intake$/, route: '/public/carte-grise/intake' },
-  { pattern: /^\/public\/vehicles\/[^/]+\/carte-grise$/, route: '/public/vehicles/{id}/carte-grise' }
+  { method: 'POST', pattern: /^\/public\/vin$/, route: '/public/vin' },
+  { method: 'POST', pattern: /^\/public\/carte-grise\/intake$/, route: '/public/carte-grise/intake' },
+  { method: 'POST', pattern: /^\/public\/vehicles\/[^/]+\/carte-grise$/, route: '/public/vehicles/{id}/carte-grise' },
+  { method: 'POST', pattern: /^\/public\/vehicle-analysis$/, route: '/public/vehicle-analysis' },
+  { method: 'POST', pattern: /^\/public\/scans$/, route: '/public/scans' },
+  { method: 'PUT', pattern: /^\/public\/scans\/[A-Za-z0-9_-]{32}$/, route: '/public/scans/{token}' },
+  { method: 'POST', pattern: /^\/public\/scans\/[A-Za-z0-9_-]{32}\/attach$/, route: '/public/scans/{token}/attach' },
+  { method: 'POST', pattern: /^\/public\/scans\/[A-Za-z0-9_-]{32}\/vehicle$/, route: '/public/scans/{token}/vehicle' }
 ];
+// The pattern as text: every path segment that holds a group or a class is a value, so it becomes {id}.
 function routeLabel(pattern) {
-  return pattern.source.replace(/^\^|\$$/g, '').replace(/\\\//g, '/').replace(/\(\[\^\/\]\+\)|\[\^\/\]\+/g, '{id}');
+  return pattern.source.replace(/^\^|\$$/g, '').replace(/\[\^\/\]/g, '[^]').split('\\/').map(function (part) {
+    return /[[(\\]/.test(part) ? '{id}' : part;
+  }).join('/');
 }
 function apiWriteDescriber(api) {
   return function (req, pathname) {
     if (pathname.indexOf('/public/') === 0) {
-      var open = req.method === 'POST' && PUBLIC_WRITES.filter(function (r) { return r.pattern.test(pathname); })[0];
+      var open = PUBLIC_WRITES.filter(function (r) { return r.method === req.method && r.pattern.test(pathname); })[0];
       return open ? { caller: 'anonymous', route: open.route } : null;
     }
     var p = req.principal;
@@ -486,5 +494,6 @@ module.exports = {
   createMemoryIdempotencyStore: createMemoryIdempotencyStore,
   fichesError: fichesError,
   _apiWriteDescriber: apiWriteDescriber,
+  _routeLabel: routeLabel,
   _storable: storable
 };

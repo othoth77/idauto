@@ -549,12 +549,21 @@ async function main() {
   ok(c2.length === 1 && /^credential:[0-9a-f]{12}$/.test(c2[0].caller), 'a service credential: a short hash');
   var c3 = await countedCall('POST', '/public/vehicles/PLATE-123/carte-grise', {});
   ok(c3.length === 1 && c3[0].caller === 'anonymous' && c3[0].route === '/public/vehicles/{id}/carte-grise', 'a public write: anonymous');
+  var tk = 'TOKENabcdefghijklmnopqrstuvwxyz0';
+  var pub = [['POST', '/public/vehicle-analysis', '/public/vehicle-analysis'], ['POST', '/public/scans', '/public/scans'], ['PUT', '/public/scans/' + tk, '/public/scans/{token}'],
+    ['POST', '/public/scans/' + tk + '/attach', '/public/scans/{token}/attach'], ['POST', '/public/scans/' + tk + '/vehicle', '/public/scans/{token}/vehicle']];
+  for (var k = 0; k < pub.length; k++) {
+    var cp = await countedCall(pub[k][0], pub[k][1], {});
+    ok(cp.length === 1 && cp[0].caller === 'anonymous' && cp[0].method === pub[k][0] && cp[0].route === pub[k][2], pub[k][0] + ' ' + pub[k][2] + ' is counted, without the token');
+  }
+  ok((await countedCall('POST', '/public/scans/' + tk, {})).length === 0, 'a method the scan route does not know is not counted');
+  ok(api._allRoutes.every(function (r) { return r.method === 'GET' || /^(\/([a-z0-9-]+|\{id\}))+$/.test(v1._routeLabel(r.pattern)); }), 'every write route has a clean label');
   ok((await countedCall('GET', '/api/vehicles/PLATE-123', { 'X-Test-Who': 'admin' })).length === 0, 'a read is not counted');
   ok((await countedCall('POST', '/api/vehicles', H(A, 'counted-key'))).length === 0, 'a write with a key is not counted');
   ok((await countedCall('POST', '/api/vehicles', {})).length === 0, 'a request without a recognised caller is not counted');
   ok((await countedCall('POST', '/api/no-such-route/PLATE-123', { 'X-Test-Who': 'admin' })).length === 0, 'an unknown route is not counted');
   ok((await countedCall('POST', '/api/resolve/vin', { 'X-Test-Who': 'admin' })).length === 0, 'an excluded path is not counted');
-  ok(!/PLATE-123|QUERY-VALUE|BODY-VALUE|TOKEN-VALUE|Person|person@|svc-example|user:77/.test(lines.join('\n')), 'no path value, query, body, token, name or id in the log');
+  ok(!/TOKENabc|PLATE-123|QUERY-VALUE|BODY-VALUE|TOKEN-VALUE|Person|person@|svc-example|user:77/.test(lines.join('\n')), 'no path value, query, body, token, name or id in the log');
   counted.close();
   var broken = await listen(v1.wrap(inner, { authorize: authorize, describeWrite: function () { throw new Error('boom'); } }));
   ok((await request(broken, 'POST', '/api/vehicles', A, {})).status === 201, 'a failing counter does not disturb the write');
