@@ -45,6 +45,10 @@ function getPool() {
     // not this module's concern to report further; callers see errors
     // from their own query() calls.
   });
+  // The pool only listens to idle clients. A client in use gets its own
+  // listener, so that a lost database connection fails its query and
+  // nothing else; the pool then drops the dead client.
+  pool.on('connect', function (client) { client.on('error', function () {}); });
   return pool;
 }
 
