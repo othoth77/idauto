@@ -1,0 +1,36 @@
+# MYTHOS HUB CI floor (decision D008, STD-006) for a PUBLIC repository.
+# GitHub does not let a public repository call reusable workflows that live in a private repository, and
+# othoth77/hub is private, so this file runs the hub secret-scan steps inline (same gitleaks version and
+# SHA-256 as othoth77/hub .github/workflows/secret-scan.yml). Public repositories run on GitHub-hosted
+# ubuntu-latest only: never on the self-hosted fleet (D008).
+name: hub-standard
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: hub-standard-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  secrets:
+    name: secret scan (gitleaks, tree)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256_LINUX_X64: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install gitleaks (pinned SHA-256)
+        run: |
+          set -euo pipefail
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/$f"
+          echo "$GITLEAKS_SHA256_LINUX_X64  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan the checked-out tree (values redacted)
+        run: '"$RUNNER_TEMP/gitleaks" dir . --no-banner --redact --exit-code 2'

@@ -1,0 +1,19 @@
+# mythos.project.yaml: MYTHOS project manifest (D010 standard_version, D011 agent contract, D020 project id).
+# Schema: https://github.com/othoth77/hub/blob/v1.0.0/templates/schema/mythos.project.schema.json
+# othkm is the only authority for project information (D020); this file only links the repository to it.
+# Added by the D011/D010 rollout (hub templates/rollout); project id from othkm projects/registry.json at 23967fbe271e.
+schema: mythos-project/1
+id: idauto
+project_id: PRJ-001  # permanent project ID allocated by othkm projects/registry.json (D021); never invented
+name: "IDauto"
+archetype: null  # to resolve with the owner (hub blueprints/README.md)
+owner: othoth77
+repository: othoth77/idauto
+standard_version: "1.0.0"
+hub:
+  repository: othoth77/hub
+  ref: v1.0.0
+authorities: []  # hub registries/authorities.json ids used by this repository: not inventoried by the rollout
+generated_by:
+  tool: rollout
+  decision: D011
