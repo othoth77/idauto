@@ -232,7 +232,7 @@
   async function analyse(c) {
     q("[data-hp-busy]").textContent = t("Analyse en cours…");
     var r;
-    try { r = await A.analyse(c, { visionEnabled: c.outside, visionUrl: "/public/vehicle-analysis", post: function (url, blob) { return req("POST", url, blob, { "Content-Type": "image/jpeg" }); } }); }
+    try { r = await A.analyse(c, { visionEnabled: c.outside, visionUrl: "/public/vehicle-analysis", post: function (url, blob) { return req("POST", url, blob, { "Content-Type": "image/jpeg", "X-IDauto-Photo-Notice": A.NOTICE_VERSION }); } }); }
     catch (e) { r = { analysis: { plate: null, fields: {} }, plateSeen: false, visionError: "unreachable", failed: true }; }
     if (c !== current) return;
     c.result = r;
@@ -343,7 +343,7 @@
   });
 
   // what this visitor may do: a signed-in workshop stores and saves; an anonymous visitor only if the owner enabled it
-  var outside = getJson("/public/vehicle-analysis").then(function (o) { return !!o.enabled; }).catch(function () { return false; });
+  var outside = req("GET", "/public/vehicle-analysis", null, { "X-IDauto-Photo-Notice": A.NOTICE_VERSION }).then(function (o) { return !!o.enabled; }).catch(function () { return false; });
   getJson("/public/geo/tn").then(function (g) { geoData = g; g.governorates.forEach(function (x) { gov.appendChild(el("option", { value: x.name, "data-i18n-skip": "" }, x.name)); }); }).catch(function () {});
   fetch("/api/workspace/vehicle-recognition", { credentials: "same-origin", headers: { "X-IDauto-Session": "1" } }).then(function (r) {
     if (r.ok) { mode = "workshop"; return null; }

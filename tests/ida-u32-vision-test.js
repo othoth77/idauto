@@ -137,9 +137,10 @@ var JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
   ['IDAUTO_PUBLIC_VISION', 'IDAUTO_VISION_PROVIDER', 'IDAUTO_VISION_API_KEY', 'ANTHROPIC_API_KEY'].forEach(function (k) { saved[k] = process.env[k]; delete process.env[k]; });
   vision.analyse = async function () { called++; return { enabled: true, vehicle_visible: true, view: 'front', fields: vision.normalise({}).fields }; };
   var pub = routes.createPublicPhotoAnalysis({ db: {}, clientIpHash: function () { return 'h'; }, retryAfterSeconds: function () { return 1; }, rateLimit: { enforcePublicResolution: async function () { spent++; return { allowed: true }; } } });
-  async function visit(method) {
+  async function visit(method, version) {
     var req = require('stream').Readable.from(method === 'POST' ? [JPEG] : []), res = { writeHead: function (s) { res.status = s; }, end: function (b) { res.body = JSON.parse(b); } };
     req.method = method; req.headers = { 'content-type': 'image/jpeg', 'content-length': String(JPEG.length) };
+    if (version !== null) req.headers['x-idauto-photo-notice'] = version || routes.NOTICE_VERSION;
     await pub.handle(req, res, '/public/vehicle-analysis'); return res;
   }
   // [public switch, provider, key] → open?
@@ -150,6 +151,12 @@ var JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
     var says = await visit('GET'), does = await visit('POST');
     ok(says.body.enabled === S[3] && does.body.vehicle_analysis.enabled === S[3] && called === (S[3] ? 1 : 0) && spent === called, 'public ' + S[0] + ', provider ' + S[1] + ', key ' + !!S[2] + ' → ' + (S[3] ? 'sent' : 'nothing sent'));
   }
+  // the last setting above is open: only a page with the current text gets through
+  for (var w of [null, '0', '2', 'undefined']) {
+    called = 0; spent = 0; says = await visit('GET', w); does = await visit('POST', w);
+    ok(says.body.enabled === false && does.status === 200 && does.body.vehicle_analysis.enabled === false && called === 0 && spent === 0, 'open, but the page sends version ' + w + ' → nothing sent');
+  }
+  ok(A.NOTICE_VERSION === routes.NOTICE_VERSION && (home.match(/"X-IDauto-Photo-Notice": A\.NOTICE_VERSION/g) || []).length === 2, 'the page and the server name the same version, on both requests');
   Object.keys(saved).forEach(function (k) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; });
   vision.analyse = realAnalyse;
   var texts = [A.privacyText(false, false), A.privacyText(false, true), A.privacyText(true, false), A.privacyText(true, true)];

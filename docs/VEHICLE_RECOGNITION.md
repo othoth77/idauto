@@ -85,7 +85,8 @@ These lines open the analysis for signed-in workshop accounts only. The public h
 default: `IDAUTO_PUBLIC_VISION=1`. Without it `GET /public/vehicle-analysis` answers `{ enabled: false }`, the public
 route never calls the provider, and the homepage keeps saying that the photo is analysed on the device. With it, the
 homepage says that the photo goes to an outside service and shows the notice of [PRIVACY.md](PRIVACY.md) before
-anything is sent; a page opened before the change sends nothing until it is reloaded. Signed-in accounts that use the
+anything is sent; a page opened before the change sends nothing until it is reloaded. The page sends the version of its text
+(`X-IDauto-Photo-Notice`); without the current version the server answers as if the analysis were off. Signed-in accounts that use the
 homepage follow the homepage switch; the workshop pages follow the workshop setting.
 
 - The browser calls our own route `POST /api/workspace/vehicle-recognition` (signed-in account with `vehicle:write`,

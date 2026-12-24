@@ -25,7 +25,8 @@ var server, port, ip = '10.31.' + crypto.randomInt(1, 250) + '.' + crypto.random
 function request(method, p, body, headers) {
   return new Promise(function (resolve, reject) {
     var payload = body === undefined || body === null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body));
-    var h = Object.assign({ 'Content-Length': payload ? payload.length : 0, 'X-Real-IP': ip }, headers || {});
+    var h = Object.assign({ 'Content-Length': payload ? payload.length : 0, 'X-Real-IP': ip, 'X-IDauto-Photo-Notice': '1' }, headers || {});
+    if (h['X-IDauto-Photo-Notice'] === null) delete h['X-IDauto-Photo-Notice'];   // a page of an earlier release
     var req = http.request({ hostname: '127.0.0.1', port: port, path: p, method: method, headers: h }, function (res) {
       var c = []; res.on('data', function (x) { c.push(x); });
       res.on('end', function () { var raw = Buffer.concat(c).toString('utf8'), parsed = null; try { parsed = JSON.parse(raw); } catch (_) {} resolve({ status: res.statusCode, body: parsed, raw: raw, headers: res.headers }); });
@@ -70,6 +71,8 @@ var JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBy
   var va = on.body && on.body.vehicle_analysis;
   ok(on.status === 200 && va.available === true && va.fields.make.value === 'Chevrolet' && va.fields.model.value === 'Aveo' && va.view === 'rear' && va.plate.text === '173 تونس 8116', 'the fields come back, as the model saw them');
   ok(seen && seen.equals(JPEG), 'exactly the bytes sent were analysed');
+  var spent = calls, oldGet = await request('GET', '/public/vehicle-analysis', null, { 'X-IDauto-Photo-Notice': null }), oldPost = await request('POST', '/public/vehicle-analysis', JPEG, { 'Content-Type': 'image/jpeg', 'X-IDauto-Photo-Notice': null });
+  ok(oldGet.body.enabled === false && oldPost.status === 200 && oldPost.body.vehicle_analysis.enabled === false && calls === spent, 'a page of an earlier release is told « off », and its photograph is not sent on');
   ok(on.raw.indexOf('anthropic') === -1 && on.raw.indexOf('secret-model-id') === -1 && on.raw.indexOf(process.env.IDAUTO_VISION_API_KEY) === -1 && !('provider' in va) && !('model' in va), 'the answer names neither the provider nor the model, and never carries the key');
   ok(on.headers['cache-control'] === 'no-store' && on.headers['x-content-type-options'] === 'nosniff', 'answers are not cached');
   vision.analyse = async function () { return { enabled: true, provider: 'anthropic', model: 'm', error: 'provider_auth', fields: vision.normalise({}).fields }; };

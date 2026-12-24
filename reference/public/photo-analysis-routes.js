@@ -36,6 +36,11 @@ var registration = require('../workspace/registration-service.js');
 var STORE_LIMIT = { limit: 20, window_seconds: 3600 }, WRITE_LIMIT = { limit: 5, window_seconds: 3600 };
 // The outside image service has its own switch for anonymous visitors: configuring it for the workshop does not open the homepage.
 function analysisEnabled() { return process.env.IDAUTO_PUBLIC_VISION === '1' && vision.config().enabled; }
+// Only a page that shows the current text may send a photograph out. A page of an earlier release, still open in a tab or kept by a
+// proxy, does not send this version and is answered as if the analysis were off. Same value as NOTICE_VERSION in web/citizen/photo-analysis.js;
+// raise both when the text or the notice changes.
+var NOTICE_VERSION = '1';
+function openFor(req) { return analysisEnabled() && req.headers['x-idauto-photo-notice'] === NOTICE_VERSION; }
 function storeEnabled() { return process.env.IDAUTO_PUBLIC_SCAN_STORE === '1'; }
 
 var ANALYSIS_LIMIT = { limit: parseInt(process.env.IDAUTO_PUBLIC_ANALYSIS_PER_10MIN || '10', 10), window_seconds: 600 };   // each one is a paid provider call when enabled
@@ -120,13 +125,13 @@ function createPublicPhotoAnalysis(ctx) {
   async function handle(req, res, pathname) {
     if (pathname === '/public/scans' || pathname.indexOf('/public/scans/') === 0) return handleScans(req, res, pathname);
     if (pathname === '/public/vehicle-analysis') {
-      if (req.method === 'GET') { json(res, 200, { enabled: analysisEnabled() }); return true; }
+      if (req.method === 'GET') { json(res, 200, { enabled: openFor(req) }); return true; }
       if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }, { 'Allow': 'GET, POST' }); return true; }
       if (!/^image\/jpeg\b/i.test(String(req.headers['content-type'] || ''))) { json(res, 415, { error: 'UNSUPPORTED_MEDIA_TYPE', message_fr: 'Une image JPEG est attendue.' }); return true; }
       var declared = Number(req.headers['content-length'] || 0);
       if (declared > vision.MAX_IMAGE_BYTES) { req.resume(); json(res, 413, { error: 'PAYLOAD_TOO_LARGE', message_fr: 'Image trop volumineuse.' }); return true; }
-      // Analysis OFF: nothing is sent anywhere, so nothing is counted — the page is simply told.
-      if (!analysisEnabled()) { req.resume(); json(res, 200, { vehicle_analysis: publicView({ enabled: false, fields: vision.normalise({}).fields }) }); return true; }
+      // Analysis OFF, or a page with an earlier text: nothing is sent anywhere, so nothing is counted — the page is simply told.
+      if (!openFor(req)) { req.resume(); json(res, 200, { vehicle_analysis: publicView({ enabled: false, fields: vision.normalise({}).fields }) }); return true; }
       if (!(await budget(req, res, 'public_vision', ANALYSIS_LIMIT))) { req.resume(); return true; }
       var bytes = await readCapped(req, vision.MAX_IMAGE_BYTES);
       if (!bytes) { json(res, 413, { error: 'PAYLOAD_TOO_LARGE', message_fr: 'Image trop volumineuse.' }); return true; }
@@ -150,4 +155,4 @@ function createPublicPhotoAnalysis(ctx) {
   return { handle: handle, ANALYSIS_LIMIT: ANALYSIS_LIMIT, GEO_LIMIT: GEO_LIMIT };
 }
 
-module.exports = { createPublicPhotoAnalysis: createPublicPhotoAnalysis };
+module.exports = { createPublicPhotoAnalysis: createPublicPhotoAnalysis, NOTICE_VERSION: NOTICE_VERSION };

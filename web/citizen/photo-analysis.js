@@ -125,6 +125,9 @@
     return out;
   }
 
+  // Sent with each public request, so that the server knows which text this page shows (reference/public/photo-analysis-routes.js).
+  // Raise both values when a text below or the notice in index.html changes.
+  var NOTICE_VERSION = "1";
   // What the homepage tells a person before a photograph: stored = IDauto keeps it, outside = it goes to the outside image service.
   function privacyText(stored, outside) {
     if (stored) return outside
@@ -135,5 +138,5 @@
       : "Photographiez le véhicule en entier, de face ou de dos. La photo est analysée sur votre appareil ; elle n'est pas enregistrée.";
   }
 
-  return { privacyText: privacyText, prepare: prepare, analyse: analyse, assess: assess, mergeColour: mergeColour, askPosition: askPosition, MAX_EDGE: MAX_EDGE };
+  return { NOTICE_VERSION: NOTICE_VERSION, privacyText: privacyText, prepare: prepare, analyse: analyse, assess: assess, mergeColour: mergeColour, askPosition: askPosition, MAX_EDGE: MAX_EDGE };
 });
