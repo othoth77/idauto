@@ -415,6 +415,7 @@ var ADMIN_ASSETS = {
   '/admin/vehicle': { file: 'admin-vehicle.html', contentType: 'text/html; charset=utf-8' },
   '/admin/vehicle/': { file: 'admin-vehicle.html', contentType: 'text/html; charset=utf-8' },
   '/admin/vehicle-ui.js': { file: 'admin-vehicle-ui.js', contentType: 'application/javascript; charset=utf-8' },
+  '/admin/vehicle-archive.js': { file: 'admin-vehicle-archive.js', contentType: 'application/javascript; charset=utf-8' },
   '/admin/shell.js': { file: 'admin-shell.js', contentType: 'application/javascript; charset=utf-8' },
   '/admin/console.js': { file: 'admin-console.js', contentType: 'application/javascript; charset=utf-8' },
   // IDA-ADMIN-2 — maintenance history (static shell; data from /api/admin/maintenance).
@@ -422,6 +423,8 @@ var ADMIN_ASSETS = {
   '/admin/maintenance/': { file: 'admin-maintenance.html', contentType: 'text/html; charset=utf-8' },
   '/admin/maintenance-ui.js': { file: 'admin-maintenance-ui.js', contentType: 'application/javascript; charset=utf-8' },
   // IDA-ADMIN-3 — ateliers and data sources.
+  '/admin/cartes-grises': { file: 'admin-carte-grise.html', contentType: 'text/html; charset=utf-8' },   // Update 6
+  '/admin/carte-grise-ui.js': { file: 'admin-carte-grise-ui.js', contentType: 'application/javascript; charset=utf-8' },
   '/admin/sources': { file: 'admin-sources.html', contentType: 'text/html; charset=utf-8' },
   '/admin/sources/': { file: 'admin-sources.html', contentType: 'text/html; charset=utf-8' },
   '/admin/sources-ui.js': { file: 'admin-sources-ui.js', contentType: 'application/javascript; charset=utf-8' },
@@ -520,6 +523,8 @@ var CITIZEN_ASSETS = {
   // IDA-V14 (home search) — the shared carte grise scanner on the homepage: Scanic (MIT, vendored), the scanner module, the page script, the fra/ara OCR models (below, beside eng).
   '/assets/scanic.umd.js': { file: 'vendor/scanic/scanic.umd.js', contentType: 'application/javascript; charset=utf-8' },
   '/assets/registration-scanner.js': { file: 'citizen/registration-scanner.js', contentType: 'application/javascript; charset=utf-8' },
+  '/assets/carte-grise-capture.js': { file: 'citizen/carte-grise-capture.js', contentType: 'application/javascript; charset=utf-8' },
+  '/assets/home-carte-grise.js': { file: 'citizen/home-carte-grise.js', contentType: 'application/javascript; charset=utf-8' },
   '/assets/home-registration.js': { file: 'citizen/home-registration.js', contentType: 'application/javascript; charset=utf-8' },
   '/assets/tesseract/fra.traineddata.gz': { file: 'vendor/tesseract/fra.traineddata.gz', contentType: 'application/octet-stream' },
   '/assets/tesseract/ara.traineddata.gz': { file: 'vendor/tesseract/ara.traineddata.gz', contentType: 'application/octet-stream' },
@@ -1066,6 +1071,75 @@ async function recordPlateLookupMiss(req, plateNumber) {
       what: 'public_plate_lookup_miss',
       reason: err && err.code ? String(err.code) : 'unknown'
     }));
+  }
+}
+
+// Update 4 — POST /public/vin { vin } → { ivid } — the homepage's VIN search, at exactly the plate route's level of
+// disclosure: the vehicle's IVID (and from it the public passport), nothing else. The VIN travels in the BODY, never in a
+// URL (proxy logs keep URLs); it is never echoed back. Exact match on the normalised value (upper case, spaces and dashes
+// removed, ISO 3779 alphabet). Same kill switch and same per-client budget as the plate route. EVERY lookup — hit or
+// miss — is audited (the VIN stays a scoped, always-audited identifier), with a fingerprint of the VIN, never the VIN.
+async function handlePublicVinRoute(req, res) {
+  if (!loadPublicResolutionConfig().enabled) return notFound(res);
+  if (req.method !== 'POST') {
+    res.writeHead(405, { 'Content-Type': 'application/json', 'Allow': 'POST' });
+    return res.end(JSON.stringify({ error: 'method not allowed' }));
+  }
+  var body;
+  try { body = await readJsonBody(req); } catch (e) { return sendJson(res, e.httpStatus === 413 ? 413 : 400, { error: 'invalid body' }); }
+  var check = require('./vehicle/vin.js').validate(body && typeof body.vin === 'string' ? body.vin.slice(0, 64) : '');
+  if (!check.ok) return sendJson(res, 400, { error: 'INVALID_VIN', reason: check.reason, message_fr: 'Numéro de châssis invalide : 17 caractères, lettres et chiffres, sans I, O ni Q.' });
+  var limitResult = await rateLimit.enforcePublicResolution(db, clientIpHash(req), loadPublicResolutionConfig());
+  if (!limitResult.allowed) {
+    res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfterSeconds(limitResult.retry_at)) });
+    return res.end(JSON.stringify({ error: 'rate limit exceeded' }));
+  }
+  // the fact index (IDA-V10) answers "which vehicle has this VIN"; merges are followed to the canonical record
+  var result = await db.query(
+    'WITH RECURSIVE chain(id, ivid, merged_into_id, depth) AS (' +
+    "  SELECT v.id, v.ivid, v.merged_into_id, 0 FROM idauto_vehicle_facts f JOIN idauto_vehicles v ON v.id = f.vehicle_id " +
+    "  WHERE f.fact_key = 'vin' AND f.is_active = TRUE AND (f.fact_value_normalized = $1 OR UPPER(TRIM(f.fact_value)) = $2)" +   // older VIN facts have no normalized value (both indexed: IDA-V10 + ida-u4b)
+    '  UNION ALL' +
+    '  SELECT v.id, v.ivid, v.merged_into_id, c.depth + 1 FROM chain c JOIN idauto_vehicles v ON v.id = c.merged_into_id WHERE c.depth < 16' +
+    ') SELECT DISTINCT ivid FROM chain WHERE merged_into_id IS NULL LIMIT 2',
+    [check.vin.toLowerCase(), check.vin]);
+  var fp = 'vin:' + require('crypto').createHash('sha256').update(check.vin).digest('hex').slice(0, 16);
+  var hit = result.rows.length === 1 ? result.rows[0].ivid : null;
+  try {
+    var owner = resolveOwnerSession(req);
+    await writes.recordAnonymousAuditEvent({ event_type: hit ? 'public_vin_lookup_hit' : 'public_vin_lookup_miss', actor_type: owner ? 'admin' : 'anonymous', actor_ref: owner || null,
+      target_type: 'vin_fingerprint', target_ref: fp, change_summary: hit ? 'vehicle found by VIN' : result.rows.length > 1 ? 'VIN shared by several identities (merge needed)' : 'VIN not registered', ip_hash: clientIpHash(req) });
+  } catch (err) { console.log(JSON.stringify({ at: new Date().toISOString(), event: 'audit_write_failed', what: 'public_vin_lookup', reason: err && err.code ? String(err.code) : 'unknown' })); }
+  // two identities share this VIN: a merge must resolve it — answer "not found" rather than pick one
+  if (!hit) return notFound(res);
+  sendJson(res, 200, { ivid: hit });
+}
+
+// Update 5 — POST /public/vehicles/:ivid/carte-grise — a visitor deposits a carte grise (photo, image file, PDF, pasted
+// image or text) for the vehicle found by plate or VIN. OFF unless IDAUTO_PUBLIC_CARTE_GRISE=1 (owner gate: personal data,
+// legal gates L01/L02); when off, the route does not exist (404). A deposit is NEVER the vehicle's current carte grise:
+// it waits for an administrator (review_status pending_review). Stored as given; no OCR, no extraction (PENDING_LENS).
+async function handlePublicCarteGriseRoute(req, res, ivid) {
+  if (process.env.IDAUTO_PUBLIC_CARTE_GRISE !== '1') return notFound(res);
+  if (req.method !== 'POST') { res.writeHead(405, { 'Content-Type': 'application/json', 'Allow': 'POST' }); return res.end(JSON.stringify({ error: 'method not allowed' })); }
+  var h = clientIpHash(req);
+  var limitResult = await rateLimit.enforcePublicResolution(db, 'cg:' + h, { limit: parseInt(process.env.IDAUTO_PUBLIC_CG_PER_HOUR || '6', 10), window_seconds: 3600 });
+  if (!limitResult.allowed) { req.resume(); res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfterSeconds(limitResult.retry_at)) }); return res.end(JSON.stringify({ error: 'rate limit exceeded', message_fr: 'Trop d\'envois : réessayez plus tard.' })); }
+  var bytes;
+  try { bytes = await readBinaryBody(req); } catch (e) { return sendJson(res, e.httpStatus || 400, { error: 'invalid body' }); }
+  var fn = null; try { fn = decodeURIComponent(String(req.headers['x-idauto-filename'] || '')).slice(0, 255) || null; } catch (e) { fn = null; }
+  try {
+    var input = { bytes: bytes, content_type: req.headers['content-type'], face: req.headers['x-idauto-face'], method: req.headers['x-idauto-input'], filename: fn };
+    var who = { identity: 'public:' + String(h || 'unknown').slice(0, 16), principal: { kind: 'public', scopes: [] } };
+    // Update 6 — ivid null: a carte grise without a vehicle (intake), reviewed by an administrator like any public deposit
+    var out = ivid === null ? await require('./documents/carte-grise-intake.js').submit(input, who, { public: true })
+      : await require('./documents/carte-grise-service.js').store(ivid, input, who, { public: true });
+    var dup = ivid === null ? !!out.duplicate : !!out.duplicate_of;
+    // the visitor learns that it was received — not the document's id, versions or anything else about the vehicle's file
+    sendJson(res, dup ? 200 : 202, { received: true, duplicate: dup, review: 'pending' });
+  } catch (err) {
+    var st = err.httpStatus || (err.code === 'VEHICLE_NOT_FOUND' ? 404 : 400);
+    sendJson(res, st, { error: err.code || 'REFUSED', reason: err.details && err.details.reason || null });
   }
 }
 
@@ -2212,7 +2286,12 @@ function createServer() {
       // table below.
       if (pathname === '/public' || pathname.indexOf('/public/') === 0) {
         try {
-          await handlePublicPassportRoute(req, res, pathname);
+          var cgPub = /^\/public\/vehicles\/([^/]+)\/carte-grise$/.exec(pathname);
+          if (pathname === '/public/vin') await handlePublicVinRoute(req, res);      // Update 4 — VIN lookup, kept apart from the passport handler
+          else if (cgPub) await handlePublicCarteGriseRoute(req, res, decodeURIComponent(cgPub[1]));   // Update 5 — public deposit (off by default)
+          else if (pathname === '/public/carte-grise/intake') await handlePublicCarteGriseRoute(req, res, null);   // Update 6 — without a vehicle (same switch)
+          else if (pathname === '/public/carte-grise-config') sendJson(res, 200, { public_deposit: process.env.IDAUTO_PUBLIC_CARTE_GRISE === '1' });
+          else await handlePublicPassportRoute(req, res, pathname);
         } catch (err) {
           // F7 (Opus review, 2026-08-19): a response may already be
           // underway by the time an error surfaces here — destroy the
@@ -2312,6 +2391,11 @@ module.exports = {
   // done through v12-routes.createV12 in tests; these expose the live ones).
   _v12: v12,
   _v14: v14,
+  // IDA-G8: exported for tests/ida-openapi-contract-test.js, which checks the
+  // documented contract (docs/contracts/) against the real dispatch and scope
+  // tables in both directions. Not a public API.
+  _allRoutes: ALL_ROUTES,
+  _routeScopes: ALL_ROUTE_SCOPES,
   // IDA-V13: exported for tests/ida-v13-auth-session-test.js.
   _authenticate: authenticate,
   _loginAssets: ['/login', '/login/', '/login/login-ui.js', '/login/login.css']

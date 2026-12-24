@@ -13,6 +13,31 @@ Citizen → Vehicle Identity → Digital Vehicle Passport → Evidence
 
 ---
 
+## CONTACT OWNERSHIP NOTICE
+
+**Person and organisation identity in Mythos is owned by [CONTACT](https://github.com/othoth77/contact)**,
+the master contact registry (ids `CNT1`). IDauto is a *Contact Consumer*: in the target
+state it stores only the owner's `contact_id`, plus its own vehicle, dossier, workshop and audit data.
+
+**Integration in progress — shadow mode available, local owner store still authoritative until
+migration is verified.**
+
+| Item | State |
+|---|---|
+| SDK | vendored verbatim (one header line added, never edited locally): `reference/contact/contact-client.js` (CONTACT commit `2fc5599`) |
+| Seam | `reference/contact/owner-identity.js`, mode `IDAUTO_CONTACT_MODE` = `off` (default) · `shadow` · `authoritative` |
+| `off` | today's behaviour everywhere: no CONTACT call |
+| `shadow` | the owner is still written to `idauto_vehicle_owner_contacts`; after the commit it is resolved in CONTACT and the CNT is stored in `contact_id`. CONTACT down → the request still succeeds, the row is marked `contact_sync_pending` |
+| `authoritative` | implemented and tested, **not enabled anywhere**: CONTACT first, the row keeps only `contact_id`, an outage refuses the save (503) |
+| Migration | `database/migrations/ida-c1-contact-owner-link.sql` — draft, not applied to any deployed database; it must be applied before `shadow` is switched on |
+| Removal of the local owner table | **BLOCKED** until CONTACT is deployed and the backfill is verified (before/after counts) |
+
+The owner-identity design described in `docs/PRIVACY_ARCHITECTURE.md` §1a (local owner contact
+per workshop) is **Legacy** from now on: it remains the running behaviour until the switch, and is
+kept for history.
+
+---
+
 ## What IDauto is
 
 A **protocol** for stating and verifying facts about a vehicle, plus a **reference
@@ -103,11 +128,11 @@ Nothing in this repository pretends to be further along than it is.
 | Area | State |
 |---|---|
 | PostgreSQL schema (24 tables, zero owner-PII columns on vehicles and plates) | **IMPLEMENTED** — since IDA-UI-3 the owner's contact lives in a separate, per-workshop, audited table (`docs/PRIVACY_ARCHITECTURE.md` §1a, owner decision 2026-11-05) |
-| Read + write API, atomic audit logging | **IMPLEMENTED** (reference implementation; not deployed publicly) |
+| Read + write API, atomic audit logging | **IMPLEMENTED** (reference implementation; for what is deployed, see the Deployment row below) |
 | Content-addressed media storage | **IMPLEMENTED** |
 | Community ingestion service, rate limiting, review queue | **IMPLEMENTED** (admin-only route; no public endpoint exists) |
 | Off-host backup, restore-verified | **IMPLEMENTED** — a verified off-host copy of the database exists (2026-08-14); since then a nightly scheduled off-host backup (database + media), remote verification and a monthly restore test run on the host (re-checked 2026-10-30) |
-| Real multi-user authentication | **BLOCKED** — see [`docs/ROADMAP.md`](docs/ROADMAP.md) IDA-2E |
+| Real multi-user authentication | **IMPLEMENTED** for web users since IDA-V13 (see the Web authentication row below). Server-to-server callers still use the static bearer map `IDAUTO_ADMIN_IDENTITIES`; the Mythos OS auth service integration of [`docs/ROADMAP.md`](docs/ROADMAP.md) IDA-2E does not exist |
 | Citizen passport, professional issuers, AI verification | **SPECIFIED**, not implemented |
 | W3C Verifiable Credentials / DID interoperability | **SPECIFIED**, not implemented |
 | Blockchain anchoring and Merkle batching | **SPECIFIED**, not implemented — no chain integration exists in this repository |
@@ -123,6 +148,7 @@ Nothing in this repository pretends to be further along than it is.
 | Client restructuring (2026-11-06): five-section menu (Tableau de bord · Véhicules · Ateliers · Pièces · Paramètres), dashboard of five database counts each linked to its list, workshop page (vehicles and repairs), parts with totals per declared source | **IMPLEMENTED** (branch `feature/client-restructure-20261106`) — superseded by IDA-UI-4 (`docs/SIMPLIFICATION_2026-11.md`) |
 | Simplification IDA-UI-4 (2026-11-06): five menu links (Tableau de bord · Véhicules · Interventions · Pièces · Paramètres), vehicle form with only the plate required, file editing, one intervention form with several parts and a two-choice declared source, simple parts page, one light theme | **IMPLEMENTED** (branch `feature/simplification-20261106`) — `docs/SIMPLIFICATION_2026-11.md` |
 | Operator console, admin only, read only: dashboard `/admin/dashboard`, vehicle registry `/admin/vehicles` + dossier `/admin/vehicle`, maintenance history `/admin/maintenance`, ateliers & data sources `/admin/sources`, data quality `/admin/quality` (+ French review queue `/admin/review`), security & audit `/admin/security`, one shared responsive sidebar (IDA-ADMIN-1..7) | **IMPLEMENTED** — [`docs/ADMIN_CONSOLE.md`](docs/ADMIN_CONSOLE.md) |
+| Owner identity in CONTACT, the Mythos master contact registry (2026-11-20) | **IN PROGRESS** — shadow mode available, off by default; local owner store still authoritative (see « CONTACT OWNERSHIP NOTICE » above) |
 | Web authentication: `/login` (e-mail + password, Better Auth), server-side sessions, HttpOnly + Secure cookie, roles admin / manager / technician (IDA-V13) | **IMPLEMENTED** — the manual admin access token is gone from every web page; Bearer remains for server-to-server integrations |
 
 Every roadmap item is tagged IMPLEMENTED / SPECIFIED / PLANNED / BLOCKED /
@@ -145,20 +171,33 @@ future anchoring integration that requires one is disqualified on that basis alo
 npm install
 cp .env.example .env          # then fill it in — never commit .env
 createdb idauto
-psql -d idauto -f database/schema.sql
+npm run migrate        # schema + every migration, in database/migrations/MANIFEST order (IDAUTO_DB_* env)
 psql -d idauto -f database/seed-synthetic-test-data.sql   # synthetic data only
 node tests/ida-2a-schema-and-plate-validation-test.js
 ```
 
-`npm test` → `npm run test:offline` runs the database-free suites: **16 suites, 1021 assertions,
+`npm test` → `npm run test:offline` runs the database-free suites: **21 suites, 2039 assertions,
 0 failures** on a clean checkout with no PostgreSQL and no `IDAUTO_DB_*` in the environment
-(measured 2026-09-22, and re-proved on every push by
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml), which starts no database).
+(measured 2026-11-26, and re-proved on every push by
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml), which starts no database). The AUTO contract
+suite runs there against its recorded fixture (replay, 32 assertions); with checkouts of
+`othoth77/auto` and `othoth77/agents` it runs live instead and checks the fixture for drift
+(27 assertions, 2034 in total) — [`docs/AUTO_CLIENT.md`](docs/AUTO_CLIENT.md) §5.
 
 `npm run test:db` runs the suites that need a live scratch database; `npm run test:v12`,
 `test:v13` and `test:v14` run the identification / auth / registration suites against one. Test
 execution, including which suites need a live database, is documented in
-[`ops/runbooks/TEST_RUNBOOK.md`](ops/runbooks/TEST_RUNBOOK.md).
+[`ops/runbooks/TEST_RUNBOOK.md`](ops/runbooks/TEST_RUNBOOK.md). These four scripts run on every
+push in [`.github/workflows/database.yml`](.github/workflows/database.yml), against a throwaway
+PostgreSQL 16 built by `npm run migrate` from `database/migrations/MANIFEST` (the one ordering of
+`database/schema.sql` and the migrations; a database migrated by hand is adopted with
+`npm run migrate -- --baseline`, [`docs/DATABASE.md`](docs/DATABASE.md) §1a) and the synthetic seed.
+
+The routes other systems use to find a vehicle and read its passport (public plate and passport,
+`/api/passport`, vehicle search, reference resolution, the `/api/resolve/*` resolver) have a
+machine-readable contract, [`docs/contracts/idauto-resolution.openapi.json`](docs/contracts/idauto-resolution.openapi.json)
+(OpenAPI 3.1), which `tests/ida-openapi-contract-test.js` checks against the running server in both
+directions.
 
 > **Corrected 2026-09-22.** This paragraph said `test:offline` "runs the database-free suites",
 > and it did not: `ida-v8`, `ida-v9` and `ida-v10` had been added to it and each opens a
@@ -242,3 +281,11 @@ IDauto remains compatible with Mythos ecosystem services, but does not require a
 
 Apache-2.0 for the software and the protocol specification — see [`LICENSE`](LICENSE).
 The IDauto name and brand are not covered by that licence; see [`GOVERNANCE.md`](GOVERNANCE.md).
+
+## Miniature / Details and cross-system workflow
+
+See [Miniature/Details and Cross-System Workflow](docs/MINIATURE_DETAILS_AND_CROSS_SYSTEM_WORKFLOW.md) for the shared fiche model, one-click create/resolve orchestration, ID ownership, independent numbering, related-card navigation, and retry/recovery rules.
+
+
+## AutoCatalog integration
+AutoCatalog is the canonical parts catalog; IDAUTO remains the authority for vehicle identity and passport. Existing IDAUTO parts/stock functions remain operational/local, not global catalog ownership. See [docs/AUTOCATALOG-INTEGRATION.md](docs/AUTOCATALOG-INTEGRATION.md).

@@ -1,0 +1,23 @@
+{
+  "schema": "mythos-provenance/1",
+  "module": "@mythos/pg-migrate",
+  "source": {
+    "repository": "othoth77/contact",
+    "commit": "2b95f4e4b0dd309c78d804983c40c3c185776697",
+    "tag": "pg-migrate-v1.0.0",
+    "path": "scripts"
+  },
+  "vendored_at": "2026-12-13",
+  "files": [
+    {
+      "path": "migrate.js",
+      "upstream_path": "scripts/migrate.js",
+      "sha256": "aa126c7917b588127d8313679246df0a940df43595912597cc12fa047af0e23b",
+      "modified": {
+        "reason": "IDauto runner (IDA-G9, 2026-11-25): order from database/migrations/MANIFEST, ledger idauto_schema_migrations (file, sha256, method, applied_at, applied_by), advisory lock, --baseline adoption of hand-migrated databases with catalogue probes, --dry-run/--check. Follows the contact checksum convention with a manifest instead of NNNN_ file order.",
+        "upstream_sha256": "262473dc9a3f617bef7c1770c1803d2bc41c962682697e220715ec34c151ce0e"
+      }
+    }
+  ],
+  "notes": "Recorded for D017/D018 (othoth77/contact docs/ADR/0012-pg-migrate-authority.md). This runner is NOT a copy of the authority file: it is an independent local implementation, recorded as an explained modification until this service adopts @mythos/pg-migrate in a separate, tested change (its ledger table differs, so adoption needs a ledger adoption step and never runs against a production database without its own plan, backup and rollback)."
+}
